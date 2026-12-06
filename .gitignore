@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.ipsw
+*.dmg
+*.im4p
+*.img
+*.img.xz
+*.tar.zst
+/out
+/firmware-private
+/.env

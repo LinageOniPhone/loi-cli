@@ -1,0 +1,20 @@
+[package]
+name = "loi-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "loi-agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+loi-core = { path = "../loi-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }

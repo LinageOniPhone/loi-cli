@@ -1,0 +1,104 @@
+use serde::{Deserialize, Serialize};
+
+/// Orchard Boot Contract / BLS Type #1 entry read directly by OrchardLinux/m1n1
+/// (`/loader/entries/<token>-<version>.conf` on the FAT32 XBOOTLDR partition).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct M1n1BootEntry {
+    pub token: String,
+    pub title: String,
+    pub version: String,
+    pub sort_key: String,
+    pub architecture: String,
+    pub kernel: String,
+    pub initrd: String,
+    pub devicetree: String,
+    pub cmdline: Vec<String>,
+}
+
+impl M1n1BootEntry {
+    pub fn default_lineage_24(
+        board_id: &str,
+        dtb_name: &str,
+        root_partuuid: &str,
+        kernel_version: &str,
+    ) -> Self {
+        let short_id: String = root_partuuid.chars().take(8).collect();
+        let token = format!("lineage24-{short_id}");
+        let base_dir = format!("/{token}/{kernel_version}");
+        Self {
+            token,
+            title: format!("LineageOS 24 (Android 17 GSI — iPhone X {board_id})"),
+            version: kernel_version.into(),
+            sort_key: "lineage24".into(),
+            architecture: "aa64".into(),
+            kernel: format!("{base_dir}/linux"),
+            initrd: format!("{base_dir}/initrd"),
+            devicetree: format!("{base_dir}/{dtb_name}"),
+            cmdline: vec![
+                format!("root=PARTUUID={root_partuuid}"),
+                "ro".into(),
+                "rootwait".into(),
+                "init=/init".into(),
+                "androidboot.hardware=apple_a11".into(),
+                format!("androidboot.product.model=iPhoneX-{board_id}"),
+                "androidboot.selinux=permissive".into(),
+                "androidboot.init_fatal_reboot_target=recovery".into(),
+                "firmware_class.path=/vendor/firmware".into(),
+                "psi=1".into(),
+                "console=ttySAC0,115200".into(),
+            ],
+        }
+    }
+
+    pub fn entry_filename(&self) -> String {
+        format!("/loader/entries/{}-{}.conf", self.token, self.version)
+    }
+
+    pub fn loader_conf_default(&self) -> String {
+        format!("default {}-*\n", self.token)
+    }
+}
+
+pub fn render_boot_cfg(entry: &M1n1BootEntry) -> String {
+    format!(
+        "title        {title}\nversion      {version}\nsort-key     {sort_key}\narchitecture {arch}\nlinux        {kernel}\ninitrd       {initrd}\ndevicetree   {dtb}\noptions      {opts}\n",
+        title = entry.title,
+        version = entry.version,
+        sort_key = entry.sort_key,
+        arch = entry.architecture,
+        kernel = entry.kernel,
+        initrd = entry.initrd,
+        dtb = entry.devicetree,
+        opts = entry.cmdline.join(" "),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_orchard_bls_entry_compatible_with_m1n1() {
+        let entry = M1n1BootEntry::default_lineage_24(
+            "d221",
+            "t8015-d221.dtb",
+            "4d6c1a2b-1111-2222-3333-444455556666",
+            "6.18.2-loi-a11",
+        );
+        let rendered = render_boot_cfg(&entry);
+        assert_eq!(
+            entry.entry_filename(),
+            "/loader/entries/lineage24-4d6c1a2b-6.18.2-loi-a11.conf"
+        );
+        assert_eq!(
+            entry.loader_conf_default(),
+            "default lineage24-4d6c1a2b-*\n"
+        );
+        assert!(rendered.contains("architecture aa64"));
+        assert!(
+            rendered.contains("devicetree   /lineage24-4d6c1a2b/6.18.2-loi-a11/t8015-d221.dtb")
+        );
+        assert!(rendered.contains("root=PARTUUID=4d6c1a2b-1111-2222-3333-444455556666"));
+        assert!(rendered.contains("androidboot.hardware=apple_a11"));
+    }
+}

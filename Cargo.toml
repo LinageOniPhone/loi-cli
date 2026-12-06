@@ -1,0 +1,50 @@
+[workspace]
+members = [
+    "crates/loi-core",
+    "crates/loi-ipsw",
+    "crates/loi-boot",
+    "crates/loi-cli",
+    "crates/loi-agent",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/LinageOniPhone/loi-cli"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+der = { version = "0.7", features = ["alloc", "derive", "std"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.15"
+thiserror = "2.0"
+toml = "0.8"
+walkdir = "2.5"
+which = "7.0"
+
+# Fast incremental dev builds; optimize dependencies once for snappy test/CLI runs
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Compact, stripped release binaries (especially important for RAM-resident loi-agent)
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
