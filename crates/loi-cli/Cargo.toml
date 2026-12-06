@@ -26,4 +26,5 @@ sha2 = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+walkdir = { workspace = true }
 which = { workspace = true }

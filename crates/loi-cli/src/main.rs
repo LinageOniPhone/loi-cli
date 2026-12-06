@@ -1,4 +1,5 @@
 mod build;
+mod clean;
 mod install;
 mod lineage;
 
@@ -105,6 +106,21 @@ enum Commands {
         /// Don't ask before writing the partition table
         #[arg(long)]
         yes: bool,
+    },
+    /// Free disk space: remove build outputs that `loi build` makes again
+    Clean {
+        /// loi-workspace root (default: nearest loi-workspace.toml above the current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// What to remove (default: kernel-obj, cargo, temp)
+        #[arg(value_enum)]
+        targets: Vec<clean::Target>,
+        /// Everything except the LineageOS sources (name lineage-source to remove those too)
+        #[arg(long)]
+        all: bool,
+        /// Show what would be removed and its size
+        #[arg(long, short = 'n')]
+        dry_run: bool,
     },
     /// Start the installed system (orchard launch: DFU -> m1n1 -> the default boot entry)
     Launch {
@@ -429,6 +445,17 @@ fn main() -> Result<()> {
             dry_run_disk: dry_run,
             no_boot,
             yes,
+        })?,
+        Commands::Clean {
+            workspace,
+            targets,
+            all,
+            dry_run,
+        } => clean::run(clean::CleanRequest {
+            workspace,
+            targets,
+            all,
+            dry_run,
         })?,
         Commands::Launch {
             workspace,

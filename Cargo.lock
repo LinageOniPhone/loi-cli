@@ -453,6 +453,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "walkdir",
  "which",
 ]
 

@@ -80,6 +80,18 @@ cargo run -p loi-cli -- gsi inspect ./lineage-24.0-arm64-bvN.img
 cargo run -p loi-cli -- install --board d221 --dry-run disk.json
 ```
 
+## Cleaning up
+
+```sh
+loi clean -n                     # what the default clean frees: kernel objects, cargo target/, job logs
+loi clean                        # do it
+loi clean lineage-out            # LineageOS build output (next build is a full one)
+loi clean --all                  # everything loi build makes again, except the LineageOS sources
+loi clean lineage-source         # the LineageOS repo client too (re-sync is ~100 GB)
+```
+
+Sizes are what each path takes on disk. `loi build` holds a lock (`out/.loi-build.pid`) that makes `clean` refuse to run. On Linux, `clean` also skips any path a running process has open or works in, such as a LineageOS build started by hand.
+
 ## Installing
 
 ```sh

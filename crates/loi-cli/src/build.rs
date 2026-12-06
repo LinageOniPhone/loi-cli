@@ -65,6 +65,8 @@ const RECOVERY_TEMPLATE: [&str; 2] = ["init", "orchard.toml"];
 const AGENT_TARGET: &str = "aarch64-unknown-linux-musl";
 /// The kernel's `make kernelrelease`, kept beside the boot files.
 pub(crate) const KERNEL_RELEASE: &str = "kernel.release";
+/// The cargo target directory shared by every component, under the workspace root.
+const TARGET_DIR: &str = "target";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -144,10 +146,13 @@ fn load(workspace: Option<PathBuf>) -> Result<(PathBuf, Manifest)> {
     Ok((root, manifest))
 }
 
-/// What other commands (`loi install`) need from a workspace.
+/// What other commands (`loi install`, `loi clean`) need from a workspace.
 pub(crate) struct Paths {
     pub out: PathBuf,
     pub orchard: PathBuf,
+    pub target: PathBuf,
+    pub boards: Vec<String>,
+    pub lineage: Option<PathBuf>,
 }
 
 pub(crate) fn paths(workspace: Option<PathBuf>) -> Result<Paths> {
@@ -155,7 +160,49 @@ pub(crate) fn paths(workspace: Option<PathBuf>) -> Result<Paths> {
     Ok(Paths {
         out: root.join(&manifest.build.out),
         orchard: root.join(&manifest.components.orchard),
+        target: root.join(TARGET_DIR),
+        boards: manifest.build.boards,
+        lineage: manifest.lineage.map(|l| root.join(l.tree)),
     })
+}
+
+/// PID of the running `loi build`, under out/.
+const LOCK: &str = ".loi-build.pid";
+
+/// The `loi build` currently running in this workspace, if any.
+pub(crate) fn running_build(out: &Path) -> Option<u32> {
+    let pid: u32 = fs::read_to_string(out.join(LOCK))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    (alive && pid != std::process::id()).then_some(pid)
+}
+
+/// Held while `loi build` runs, so two builds (or a clean) don't share out/.
+struct BuildLock(PathBuf);
+
+impl BuildLock {
+    fn acquire(out: &Path) -> Result<Self> {
+        if let Some(pid) = running_build(out) {
+            bail!("another loi build (pid {pid}) is running in this workspace");
+        }
+        fs::create_dir_all(out)?;
+        let path = out.join(LOCK);
+        fs::write(&path, std::process::id().to_string())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 pub fn run(req: BuildRequest) -> Result<()> {
@@ -168,7 +215,7 @@ pub fn run(req: BuildRequest) -> Result<()> {
         orchard: root.join(&manifest.components.orchard),
         out: root.join(&manifest.build.out),
         // One target dir for every component so shared crates compile once.
-        target: root.join("target"),
+        target: root.join(TARGET_DIR),
         generic_ramdisk: req
             .generic_ramdisk
             .or_else(|| manifest.build.generic_ramdisk.map(|p| root.join(p))),
@@ -219,6 +266,7 @@ pub fn run(req: BuildRequest) -> Result<()> {
         cargo_build(&ws, &ws.vendor)?;
     }
 
+    let _lock = BuildLock::acquire(&ws.out)?;
     let started = Instant::now();
     let mut jobs_run: Vec<Job> = Vec::new();
     if want(Step::Kernel) {
