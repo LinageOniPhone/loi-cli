@@ -45,7 +45,10 @@ loi build --only kernel --jobs 16
 loi build --board d221 --only firmware --only vendor
 loi build --only boot --generic-ramdisk ~/Downloads/init_boot.img
 loi build --only images --only boot --gsi ~/Downloads/gsi.img.xz
+loi build --only lineage --detach         # long builds: a systemd user service (loi-build) logging to out/logs/build.log
 ```
+
+`--detach` reruns the same command as the `loi-build` systemd user service, so it outlives the terminal. If memory runs out, the build is killed before your desktop session. Check on it with `systemctl --user status loi-build` and stop it with `systemctl --user stop loi-build`.
 
 The `lineage` step builds LineageOS 24 (`lineage_<board>-cp2a-userdebug`) in the repo client named in `[lineage]` of `loi-workspace.toml`, after adding the device and vendor trees at the workspace's pinned commits. `images` stages raw `system.img` and `vendor.img` for flashing. The system image is the LineageOS one, or a GSI given with `--gsi`; `loi-image` unpacks zip, xz, zstd and Android sparse layers in pure Rust. The vendor image always comes from the LineageOS build.
 

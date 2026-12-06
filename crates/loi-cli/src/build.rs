@@ -166,6 +166,48 @@ pub(crate) fn paths(workspace: Option<PathBuf>) -> Result<Paths> {
     })
 }
 
+/// systemd user unit of `loi build --detach`.
+const DETACHED_UNIT: &str = "loi-build";
+
+/// Re-runs this `loi build` (same arguments, without `--detach`) as a systemd
+/// user service: it survives the terminal, logs to out/logs/build.log, and if
+/// memory runs out it is killed before the desktop session.
+pub fn detach(workspace: Option<PathBuf>) -> Result<()> {
+    let ws = paths(workspace)?;
+    let logs = ws.out.join("logs");
+    fs::create_dir_all(&logs)?;
+    let log = logs.join("build.log");
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--detach")
+        .collect();
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(["--user", "--collect", "--unit", DETACHED_UNIT])
+        .args(["-p", "OOMScoreAdjust=500"])
+        .arg(format!(
+            "--working-directory={}",
+            std::env::current_dir()?.display()
+        ))
+        .arg(format!(
+            "--property=StandardOutput=append:{}",
+            log.display()
+        ))
+        .arg(format!("--property=StandardError=append:{}", log.display()))
+        .arg(format!(
+            "--setenv=PATH={}",
+            std::env::var("PATH").unwrap_or_default()
+        ))
+        .arg(std::env::current_exe()?)
+        .args(&args);
+    exec(&mut cmd, None)
+        .context("systemd-run (loi build --detach needs a systemd user session)")?;
+    println!(
+        "loi build runs as {DETACHED_UNIT}.service; log: {}\n  status: systemctl --user status {DETACHED_UNIT}\n  stop:   systemctl --user stop {DETACHED_UNIT}",
+        log.display()
+    );
+    Ok(())
+}
+
 /// PID of the running `loi build`, under out/.
 const LOCK: &str = ".loi-build.pid";
 

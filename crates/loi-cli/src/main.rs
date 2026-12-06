@@ -50,6 +50,10 @@ enum Commands {
         /// Boot this GSI (raw, sparse, .xz, .zst or .zip) instead of LineageOS's system
         #[arg(long)]
         gsi: Option<PathBuf>,
+        /// Run as a systemd user service (loi-build) that outlives this terminal,
+        /// logging to out/logs/build.log; follow it with journalctl or the log
+        #[arg(long)]
+        detach: bool,
     },
     /// Show supported iPhone X variants and hardware subsystem bridge status
     Devices {
@@ -241,11 +245,17 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Build {
             workspace,
+            detach: true,
+            ..
+        } => build::detach(workspace)?,
+        Commands::Build {
+            workspace,
             boards,
             steps,
             jobs,
             generic_ramdisk,
             gsi,
+            detach: false,
         } => build::run(build::BuildRequest {
             workspace,
             boards,
