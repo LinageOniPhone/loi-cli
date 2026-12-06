@@ -9,10 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-loi-core = { path = "../loi-core" }
 flate2 = { workspace = true }
-serde = { workspace = true }
-thiserror = { workspace = true }
 walkdir = { workspace = true }
 
 [dev-dependencies]

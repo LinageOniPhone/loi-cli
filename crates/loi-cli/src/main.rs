@@ -1,4 +1,5 @@
 mod build;
+mod install;
 mod lineage;
 
 use std::fs;
@@ -6,18 +7,19 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use loi_boot::{BootTransportConfig, execute_stages, plan_recovery_boot, plan_tethered_launch};
 use loi_core::{
     AppleBoard, DiskSnapshot, M1n1BootEntry, PartitionPlanRequest, inspect_gsi,
     plan_android_layout, render_boot_cfg, supported_boards,
 };
-use loi_ipsw::{IpswRunner, build_vendor_firmware_bundle, parse_im4p, prepare_orchard_firmware};
+use loi_ipsw::{
+    IpswRunner, build_vendor_firmware_bundle, orchard_command, parse_im4p, prepare_orchard_firmware,
+};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "loi",
     version,
-    about = "LinageOniPhone CLI: boot and install LineageOS 24 / Android 17 GSIs on iPhone X (Apple A11)"
+    about = "LinageOniPhone CLI: build, install and boot LineageOS 24 (or an Android GSI) on iPhone X (Apple A11)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,7 +28,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Build kernel, firmware and vendor trees for a loi-workspace checkout, in parallel
+    /// Build kernel, firmware, vendor, recovery, LineageOS, images and boot files, in parallel
     Build {
         /// loi-workspace root (default: nearest loi-workspace.toml above the current directory)
         #[arg(long)]
@@ -71,14 +73,8 @@ enum Commands {
     Plan {
         #[arg(long)]
         disk_json: PathBuf,
-        #[arg(long, default_value_t = 1024)]
-        boot_mib: u64,
-        #[arg(long, default_value_t = 1024)]
-        vendor_mib: u64,
-        #[arg(long, default_value_t = 4096)]
-        system_mib: u64,
-        #[arg(long, default_value_t = 6)]
-        min_userdata_gib: u64,
+        #[command(flatten)]
+        layout: Layout,
     },
     /// Generate an Orchard BLS Type #1 boot entry (/loader/entries/*.conf) for m1n1
     BootEntry {
@@ -89,32 +85,63 @@ enum Commands {
         #[arg(long, default_value = "6.18.2-loi-a11")]
         kernel_version: String,
     },
-    /// Boot RAM recovery over USB DFU to install LineageOS 24 + vendor + private IPSW firmware
+    /// Install a `loi build` onto the phone: boot the loi recovery (orchard run),
+    /// partition free space, write vendor + system, add the boot entry
     Install {
-        #[arg(long, default_value = "d221")]
+        /// d22 (iPhone10,3) or d221 (iPhone10,6)
+        #[arg(long)]
         board: String,
-        #[arg(long, default_value = "pongo.bin")]
-        pongo: PathBuf,
-        #[arg(long, default_value = "recovery-t8015.bin")]
-        recovery: PathBuf,
+        /// loi-workspace root (default: nearest loi-workspace.toml above the current directory)
         #[arg(long)]
-        gsi: PathBuf,
+        workspace: Option<PathBuf>,
+        #[command(flatten)]
+        layout: Layout,
+        /// Simulate against a disk snapshot JSON (`loi-agent inspect` output) and print every command
+        #[arg(long, value_name = "DISK_JSON")]
+        dry_run: Option<PathBuf>,
+        /// The loi recovery is already running on the phone
         #[arg(long)]
-        firmware_bundle: Option<PathBuf>,
+        no_boot: bool,
+        /// Don't ask before writing the partition table
         #[arg(long)]
-        dry_run: bool,
+        yes: bool,
     },
-    /// Tethered cold boot: checkm8 -> PongoOS -> Orchard m1n1 (autoboot=1) -> LineageOS 24
+    /// Start the installed system (orchard launch: DFU -> m1n1 -> the default boot entry)
     Launch {
-        #[arg(long, default_value = "d221")]
-        board: String,
-        #[arg(long, default_value = "pongo.bin")]
-        pongo: PathBuf,
-        #[arg(long, default_value = "m1n1.bin")]
-        m1n1: PathBuf,
+        /// loi-workspace root, for its orchard checkout
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Start exactly this boot entry instead of loader.conf's default
+        #[arg(long)]
+        entry: Option<String>,
+        /// Print the orchard command instead of running it
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+/// Sizes of the partitions `loi` creates (userdata takes the rest of the free space).
+#[derive(Debug, clap::Args)]
+struct Layout {
+    #[arg(long, default_value_t = 1024)]
+    boot_mib: u64,
+    #[arg(long, default_value_t = 1024)]
+    vendor_mib: u64,
+    #[arg(long, default_value_t = 6144)]
+    system_mib: u64,
+    #[arg(long, default_value_t = 6)]
+    min_userdata_gib: u64,
+}
+
+impl From<Layout> for PartitionPlanRequest {
+    fn from(l: Layout) -> Self {
+        Self {
+            boot_mib: l.boot_mib,
+            vendor_mib: l.vendor_mib,
+            system_mib: l.system_mib,
+            min_userdata_gib: l.min_userdata_gib,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -362,23 +389,11 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Plan {
-            disk_json,
-            boot_mib,
-            vendor_mib,
-            system_mib,
-            min_userdata_gib,
-        } => {
+        Commands::Plan { disk_json, layout } => {
             let content = fs::read_to_string(&disk_json)
                 .with_context(|| format!("unable to read {}", disk_json.display()))?;
             let disk: DiskSnapshot = serde_json::from_str(&content)?;
-            let req = PartitionPlanRequest {
-                boot_mib,
-                vendor_mib,
-                system_mib,
-                min_userdata_gib,
-            };
-            let plan = plan_android_layout(&disk, &req)?;
+            let plan = plan_android_layout(&disk, &layout.into())?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
         Commands::BootEntry {
@@ -402,57 +417,36 @@ fn main() -> Result<()> {
         }
         Commands::Install {
             board,
-            pongo,
-            recovery,
-            gsi,
-            firmware_bundle,
+            workspace,
+            layout,
             dry_run,
-        } => {
-            let b = AppleBoard::lookup(&board)?;
-            if !dry_run {
-                let report = inspect_gsi(&gsi)?;
-                println!(
-                    "Verified GSI ({:?}, sha256={})",
-                    report.format, report.sha256
-                );
-            } else {
-                println!("[dry-run] Would inspect GSI: {}", gsi.display());
-            }
-            if let Some(fw) = firmware_bundle {
-                println!("Private IPSW firmware bundle: {}", fw.display());
-            } else {
-                println!(
-                    "Warning: no --firmware-bundle supplied. Use `loi ipsw prepare` for the board's Orchard firmware."
-                );
-            }
-            let cfg = BootTransportConfig {
-                dry_run,
-                ..Default::default()
-            };
-            let stages = plan_recovery_boot(&cfg, &b, &pongo, &recovery);
-            for stage in &stages {
-                println!("[{}] {}", stage.stage, stage.description);
-                println!("$ {}", stage.command_line());
-            }
-            execute_stages(&cfg, &stages)?;
-        }
-        Commands::Launch {
+            no_boot,
+            yes,
+        } => install::run(install::InstallRequest {
+            workspace,
             board,
-            pongo,
-            m1n1,
+            layout: layout.into(),
+            dry_run_disk: dry_run,
+            no_boot,
+            yes,
+        })?,
+        Commands::Launch {
+            workspace,
+            entry,
             dry_run,
         } => {
-            let b = AppleBoard::lookup(&board)?;
-            let cfg = BootTransportConfig {
-                dry_run,
-                ..Default::default()
-            };
-            let stages = plan_tethered_launch(&cfg, &b, &pongo, &m1n1);
-            for stage in &stages {
-                println!("[{}] {}", stage.stage, stage.description);
-                println!("$ {}", stage.command_line());
+            let ws = build::paths(workspace)?;
+            let mut cmd = orchard_command(&ws.orchard);
+            cmd.arg("launch");
+            if let Some(entry) = entry {
+                cmd.arg("--entry").arg(entry);
             }
-            execute_stages(&cfg, &stages)?;
+            if dry_run {
+                println!("{cmd:?}");
+            } else {
+                let status = cmd.status().context("failed to run orchard launch")?;
+                anyhow::ensure!(status.success(), "orchard launch failed ({status})");
+            }
         }
     }
     Ok(())

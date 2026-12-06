@@ -10,6 +10,12 @@ pub const DPS_ARM64_ROOT_TYPE_GUID: &str = "B921B045-1DF0-41C3-AF44-4C6F280D3FAE
 /// Generic Linux filesystem GUID for Android vendor & userdata partitions.
 pub const LINUX_FS_TYPE_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
+/// GPT partition names; first-stage init finds them as /dev/block/by-name/<label>.
+pub const LABEL_BOOT: &str = "loi_boot";
+pub const LABEL_VENDOR: &str = "loi_vendor";
+pub const LABEL_SYSTEM: &str = "loi_system";
+pub const LABEL_USERDATA: &str = "loi_userdata";
+
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
@@ -26,6 +32,10 @@ pub enum PartitionError {
         "safety guard triggered: planned range [{start}..{end}) overlaps protected APFS partition '{label}'"
     )]
     OverlapsApfs { label: String, start: u64, end: u64 },
+    #[error("planned partition '{planned}' overlaps existing partition '{existing}'")]
+    OverlapsExisting { planned: String, existing: String },
+    #[error("planned partition '{0}' lies outside the disk's usable range")]
+    OutsideDisk(String),
     #[error("invalid block size {0}")]
     InvalidBlockSize(u64),
     #[error(
@@ -45,6 +55,9 @@ pub struct DiskPartition {
     pub type_guid: String,
     pub start_lba: u64,
     pub end_lba: u64,
+    /// GPT unique partition GUID (PARTUUID), when the reader reports it.
+    #[serde(default)]
+    pub partuuid: Option<String>,
 }
 
 impl DiskPartition {
@@ -83,7 +96,8 @@ impl Default for PartitionPlanRequest {
         Self {
             boot_mib: 1024,
             vendor_mib: 1024,
-            system_mib: 4096,
+            // LineageOS 24 system.img is ~3 GiB; leaves room for larger GSIs.
+            system_mib: 6144,
             min_userdata_gib: 6,
         }
     }
@@ -97,6 +111,8 @@ pub struct PartitionAction {
     pub start_lba: u64,
     pub end_lba: u64,
     pub size_bytes: u64,
+    /// PARTUUID given to the new partition; the boot entry's `root=` names it.
+    pub partuuid: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,21 +134,38 @@ impl PartitionPlan {
             });
         }
         for action in &self.actions {
+            if action.start_lba < disk.first_usable_lba
+                || action.end_lba > disk.last_usable_lba
+                || action.end_lba < action.start_lba
+            {
+                return Err(PartitionError::OutsideDisk(action.label.clone()));
+            }
             for existing in &disk.partitions {
-                if existing.is_apfs()
-                    && action.start_lba <= existing.end_lba
-                    && action.end_lba >= existing.start_lba
-                {
-                    return Err(PartitionError::OverlapsApfs {
-                        label: existing.label.clone(),
-                        start: action.start_lba,
-                        end: action.end_lba,
+                if action.start_lba <= existing.end_lba && action.end_lba >= existing.start_lba {
+                    if existing.is_apfs() {
+                        return Err(PartitionError::OverlapsApfs {
+                            label: existing.label.clone(),
+                            start: action.start_lba,
+                            end: action.end_lba,
+                        });
+                    }
+                    return Err(PartitionError::OverlapsExisting {
+                        planned: action.label.clone(),
+                        existing: existing.label.clone(),
                     });
                 }
             }
         }
         Ok(())
     }
+
+    pub fn action(&self, label: &str) -> Option<&PartitionAction> {
+        self.actions.iter().find(|a| a.label == label)
+    }
+}
+
+fn new_partuuid() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn align_up(value: u64, alignment: u64) -> u64 {
@@ -207,20 +240,21 @@ pub fn plan_android_layout(
         let start = cursor;
         let end = start + lbas - 1;
         actions.push(PartitionAction {
-            label: "loi_boot".into(),
+            label: LABEL_BOOT.into(),
             filesystem: "fat32".into(),
             type_guid: XBOOTLDR_TYPE_GUID.into(),
             start_lba: start,
             end_lba: end,
             size_bytes: boot_bytes,
+            partuuid: new_partuuid(),
         });
         cursor = align_up(end + 1, align_lbas);
     }
 
     let android_specs = [
-        ("loi_vendor", "ext4", LINUX_FS_TYPE_GUID, vendor_bytes),
+        (LABEL_VENDOR, "ext4", LINUX_FS_TYPE_GUID, vendor_bytes),
         (
-            "loi_system",
+            LABEL_SYSTEM,
             "raw-gsi",
             DPS_ARM64_ROOT_TYPE_GUID,
             system_bytes,
@@ -238,6 +272,7 @@ pub fn plan_android_layout(
             start_lba: start,
             end_lba: end,
             size_bytes,
+            partuuid: new_partuuid(),
         });
         cursor = align_up(end + 1, align_lbas);
     }
@@ -246,12 +281,13 @@ pub fn plan_android_layout(
     let userdata_end = free_end;
     let userdata_bytes = (userdata_end - userdata_start + 1) * disk.block_size;
     actions.push(PartitionAction {
-        label: "loi_userdata".into(),
+        label: LABEL_USERDATA.into(),
         filesystem: "ext4".into(),
         type_guid: LINUX_FS_TYPE_GUID.into(),
         start_lba: userdata_start,
         end_lba: userdata_end,
         size_bytes: userdata_bytes,
+        partuuid: new_partuuid(),
     });
 
     let plan = PartitionPlan {
@@ -278,6 +314,7 @@ mod tests {
             type_guid: APFS_PARTITION_TYPE_GUID.into(),
             start_lba: 6,
             end_lba: apfs_end,
+            partuuid: None,
         }];
         if with_xbootldr {
             let boot_start = apfs_end + 256;
@@ -288,6 +325,7 @@ mod tests {
                 type_guid: XBOOTLDR_TYPE_GUID.into(),
                 start_lba: boot_start,
                 end_lba: boot_end,
+                partuuid: None,
             });
         }
         DiskSnapshot {
@@ -310,6 +348,26 @@ mod tests {
         assert_eq!(plan.actions[0].type_guid, XBOOTLDR_TYPE_GUID);
         assert_eq!(plan.actions[2].type_guid, DPS_ARM64_ROOT_TYPE_GUID);
         assert!(plan.actions[0].start_lba > disk.partitions[0].end_lba);
+        let uuids: std::collections::HashSet<_> =
+            plan.actions.iter().map(|a| a.partuuid.as_str()).collect();
+        assert_eq!(uuids.len(), 4);
+        assert!(plan.action(LABEL_SYSTEM).is_some());
+    }
+
+    #[test]
+    fn rejects_plans_over_any_existing_partition() {
+        let disk = sample_64g_disk(40, true);
+        let mut plan = plan_android_layout(&disk, &PartitionPlanRequest::default()).unwrap();
+        plan.actions[0].start_lba = disk.partitions[1].start_lba;
+        assert!(matches!(
+            plan.verify_against(&disk),
+            Err(PartitionError::OverlapsExisting { .. })
+        ));
+        plan.actions[0].start_lba = 0;
+        assert!(matches!(
+            plan.verify_against(&disk),
+            Err(PartitionError::OutsideDisk(_))
+        ));
     }
 
     #[test]

@@ -1,0 +1,42 @@
+#!/bin/busybox sh
+# loi recovery: the RAM-only Linux `loi install` runs on. Orchard's USB session
+# gives the host USB serial, USB networking and SSH, which `orchard exec` and
+# `orchard push` use to drive /usr/bin/loi-agent. The internal disk is fenced
+# read-only as soon as it appears; only `loi-agent apply` makes it writable,
+# after checking the host's plan against the live partition table.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+/bin/busybox --install -s /bin
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+mount -t devtmpfs -o nosuid devtmpfs /dev
+mount -t tmpfs -o nosuid,nodev tmpfs /run
+mkdir -p /dev/pts /tmp /run/loi
+mount -t devpts devpts /dev/pts
+exec </dev/console >/dev/console 2>&1
+
+# nvme-apple and its RTKit/SART helpers are modules: load drivers for every
+# present device until the NVMe namespace shows up, then fence it.
+echo /bin/modprobe > /proc/sys/kernel/modprobe
+(
+    i=0
+    while [ ! -e /sys/class/block/nvme0n1 ] && [ "$i" -lt 60 ]; do
+        for alias in /sys/bus/*/devices/*/modalias; do
+            [ -r "$alias" ] && modprobe -qb "$(cat "$alias")" 2>/dev/null || true
+        done
+        sleep 1
+        i=$((i + 1))
+    done
+    for d in /sys/class/block/nvme*; do
+        [ -e "$d" ] && blockdev --setro "/dev/${d##*/}"
+    done
+    echo "$i" > /run/loi/storage-fence
+) &
+
+sh /usr/libexec/orchard/usb-session || echo 'USB session failed; see above'
+name=$(cat /etc/hostname)
+echo "$name: loi recovery, RAM-only. \`loi-agent status\` shows the agent."
+while :; do
+    setsid sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 || true
+    sleep 1
+done

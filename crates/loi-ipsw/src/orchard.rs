@@ -104,6 +104,17 @@ impl Recipe {
     }
 }
 
+/// The checkout's launcher: the `orchard` program on PATH, run with this checkout's recipes and board data.
+const LAUNCHER: &str = "bin/orchard";
+
+/// An `orchard` invocation that uses `checkout`'s recipes and board data
+/// (firmware recipes, RAM payload builds, boot and device transport).
+pub fn orchard_command(checkout: &Path) -> Command {
+    let mut cmd = Command::new(checkout.join(LAUNCHER));
+    cmd.env("ORCHARD_DATA", checkout);
+    cmd
+}
+
 /// Use the selected Orchard checkout's recipe and verify each installed output.
 /// Pass an existing Orchard `fw build` output root to stage offline.
 pub fn prepare_orchard_firmware(
@@ -142,9 +153,8 @@ pub fn prepare_orchard_firmware(
         None => {
             fs::create_dir(&built).map_err(at(&built))?;
             let built = built.canonicalize().map_err(at(&built))?;
-            let launcher = checkout.join("bin/orchard");
-            let result = Command::new(&launcher)
-                .env("ORCHARD_DATA", &checkout)
+            let launcher = checkout.join(LAUNCHER);
+            let result = orchard_command(&checkout)
                 .args([
                     "fw",
                     "build",

@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod boot_entry;
 pub mod device;
 pub mod gsi;
@@ -9,6 +10,7 @@ pub use device::{AppleBoard, ModemVariant, SubsystemStatus, supported_boards};
 pub use gsi::{GsiFormat, GsiReport, SparseHeader, inspect_gsi};
 pub use manifest::{ArtifactDigest, ReleaseIndex, ReleaseManifest};
 pub use partition::{
-    APFS_PARTITION_TYPE_GUID, DiskPartition, DiskSnapshot, PartitionAction, PartitionPlan,
-    PartitionPlanRequest, plan_android_layout,
+    APFS_PARTITION_TYPE_GUID, DiskPartition, DiskSnapshot, LABEL_BOOT, LABEL_SYSTEM,
+    LABEL_USERDATA, LABEL_VENDOR, PartitionAction, PartitionPlan, PartitionPlanRequest,
+    XBOOTLDR_TYPE_GUID, plan_android_layout,
 };

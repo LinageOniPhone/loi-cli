@@ -27,7 +27,7 @@ impl M1n1BootEntry {
         let base_dir = format!("/{token}/{kernel_version}");
         Self {
             token,
-            title: format!("LineageOS 24 (Android 17 GSI — iPhone X {board_id})"),
+            title: format!("Android (LineageOS 24 vendor) — iPhone X {board_id}"),
             version: kernel_version.into(),
             sort_key: "lineage24".into(),
             architecture: "aa64".into(),
@@ -57,8 +57,13 @@ impl M1n1BootEntry {
         format!("/loader/entries/{}-{}.conf", self.token, self.version)
     }
 
+    /// Pattern for loader.conf's `default`: every version of this install.
+    pub fn default_pattern(&self) -> String {
+        format!("{}-*", self.token)
+    }
+
     pub fn loader_conf_default(&self) -> String {
-        format!("default {}-*\n", self.token)
+        format!("default {}\n", self.default_pattern())
     }
 }
 

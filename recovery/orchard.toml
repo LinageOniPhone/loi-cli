@@ -1,0 +1,10 @@
+# The loi recovery as an Orchard RAM payload. `loi build --only recovery` copies
+# this directory to out/recovery/payload, adds rootfs/usr/bin/loi-agent and runs
+# `orchard build`; `loi install` boots it with `orchard run`.
+name = "loi-recovery"
+
+[payload]
+# Stage the kernel's modules: init loads the NVMe driver stack from them.
+modules = true
+# Dropbear for the USB session (orchard exec/push), sfdisk to write the GPT.
+tools = ["dropbear", "dropbearkey", "sfdisk"]

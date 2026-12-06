@@ -4,7 +4,8 @@
 //! Each component keeps its own tool (`loi-kbuild`, `loi-vendor-pack`) and
 //! `loi` only orchestrates them, so no build logic lives in two places.
 //! Independent jobs run in parallel: the kernel build, one firmware -> vendor
-//! chain per board, and the LineageOS 24 source build. Once those finish, each
+//! chain per board, the RAM recovery for `loi install`, and the LineageOS 24
+//! source build. Once those finish, each
 //! board's flashable images (LineageOS system, or a GSI, over the LineageOS
 //! vendor) and boot files (kernel, DTB, Android initrd) are assembled, also in
 //! parallel.
@@ -20,7 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use loi_boot::ramdisk::{VendorRamdisk, generic_ramdisk, initrd};
 use loi_core::AppleBoard;
-use loi_ipsw::prepare_orchard_firmware;
+use loi_ipsw::{orchard_command, prepare_orchard_firmware};
 
 use crate::lineage::{LineageBuild, LineageConfig, Project};
 use serde::Deserialize;
@@ -35,6 +36,8 @@ pub enum Step {
     Firmware,
     /// Staged /vendor tree per board (loi-vendor-pack)
     Vendor,
+    /// RAM recovery with loi-agent for `loi install` (an Orchard payload)
+    Recovery,
     /// LineageOS 24 source build: system, vendor and ramdisk images per board
     Lineage,
     /// Raw system.img (LineageOS, or --gsi) and vendor.img per board, ready to flash
@@ -43,16 +46,25 @@ pub enum Step {
     Boot,
 }
 
-const ALL_STEPS: [Step; 6] = [
+const ALL_STEPS: [Step; 7] = [
     Step::Kernel,
     Step::Firmware,
     Step::Vendor,
+    Step::Recovery,
     Step::Lineage,
     Step::Images,
     Step::Boot,
 ];
 /// Board-independent fstab shared by first-stage init and /vendor.
 const FSTAB: &str = "etc/fstab.apple_a11";
+/// Orchard RAM payload of the loi recovery, under `out/`.
+pub(crate) const RECOVERY_PAYLOAD: &str = "recovery/payload";
+/// Files of loi-cli's `recovery/` template copied into the payload.
+const RECOVERY_TEMPLATE: [&str; 2] = ["init", "orchard.toml"];
+/// The phone's Rust target: static, so the RAM recovery needs no libc.
+const AGENT_TARGET: &str = "aarch64-unknown-linux-musl";
+/// The kernel's `make kernelrelease`, kept beside the boot files.
+pub(crate) const KERNEL_RELEASE: &str = "kernel.release";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -63,6 +75,7 @@ struct Manifest {
 
 #[derive(Debug, Deserialize)]
 struct Components {
+    cli: PathBuf,
     kernel: PathBuf,
     vendor: PathBuf,
     device: PathBuf,
@@ -90,6 +103,7 @@ pub struct BuildRequest {
 
 /// Paths resolved against the workspace root.
 struct Workspace {
+    cli: PathBuf,
     kernel: PathBuf,
     vendor: PathBuf,
     device: PathBuf,
@@ -113,8 +127,8 @@ impl Workspace {
     }
 }
 
-pub fn run(req: BuildRequest) -> Result<()> {
-    let root = match req.workspace {
+fn load(workspace: Option<PathBuf>) -> Result<(PathBuf, Manifest)> {
+    let root = match workspace {
         Some(root) => root,
         None => find_root(&std::env::current_dir()?)?,
     };
@@ -127,8 +141,27 @@ pub fn run(req: BuildRequest) -> Result<()> {
             .with_context(|| format!("failed to read {}", manifest_path.display()))?,
     )
     .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+    Ok((root, manifest))
+}
 
+/// What other commands (`loi install`) need from a workspace.
+pub(crate) struct Paths {
+    pub out: PathBuf,
+    pub orchard: PathBuf,
+}
+
+pub(crate) fn paths(workspace: Option<PathBuf>) -> Result<Paths> {
+    let (root, manifest) = load(workspace)?;
+    Ok(Paths {
+        out: root.join(&manifest.build.out),
+        orchard: root.join(&manifest.components.orchard),
+    })
+}
+
+pub fn run(req: BuildRequest) -> Result<()> {
+    let (root, manifest) = load(req.workspace)?;
     let ws = Workspace {
+        cli: root.join(&manifest.components.cli),
         kernel: root.join(&manifest.components.kernel),
         vendor: root.join(&manifest.components.vendor),
         device: root.join(&manifest.components.device),
@@ -199,6 +232,11 @@ pub fn run(req: BuildRequest) -> Result<()> {
                 Box::new(move || board_chain(ws, board, steps)),
             ));
         }
+    }
+    if want(Step::Recovery) {
+        // One payload serves every board of the platform (all T8015 here).
+        let (ws, board) = (&ws, &boards[0]);
+        jobs_run.push(("recovery".into(), Box::new(move || recovery(ws, board))));
     }
     if want(Step::Lineage)
         && let Some((config, tree)) = &ws.lineage
@@ -322,6 +360,52 @@ fn kernel(ws: &Workspace, jobs: usize) -> Result<()> {
     )
 }
 
+/// loi-agent for the phone, staged into the recovery payload, built by Orchard
+/// into `out/recovery/payload/out/<platform>/` (kernel, BusyBox, Dropbear,
+/// sfdisk, m1n1 framing). `loi install` boots it with `orchard run`.
+fn recovery(ws: &Workspace, board: &AppleBoard) -> Result<()> {
+    let log = ws.log("recovery")?;
+    exec(
+        Command::new("cargo")
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "loi-agent",
+                "--target",
+                AGENT_TARGET,
+            ])
+            .arg("--manifest-path")
+            .arg(ws.cli.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &ws.target)
+            // rustc's self-contained musl and lld: no cross C toolchain needed.
+            .env("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld"),
+        Some(log.try_clone()?),
+    )
+    .with_context(|| format!("building loi-agent (needs `rustup target add {AGENT_TARGET}`)"))?;
+
+    let payload = ws.out.join(RECOVERY_PAYLOAD);
+    remove_if_present(&payload)?;
+    let bin = payload.join("rootfs/usr/bin");
+    fs::create_dir_all(&bin)?;
+    for name in RECOVERY_TEMPLATE {
+        fs::copy(ws.cli.join("recovery").join(name), payload.join(name))
+            .with_context(|| format!("copying recovery/{name}"))?;
+    }
+    fs::copy(
+        ws.target.join(AGENT_TARGET).join("release/loi-agent"),
+        bin.join("loi-agent"),
+    )?;
+    exec(
+        orchard_command(&ws.orchard)
+            .args(["build", "--device", board.board_id])
+            .arg(&payload),
+        Some(log),
+    )
+    .context("orchard build of the recovery payload")
+}
+
 /// firmware -> vendor for one board; vendor stages the firmware just built.
 fn board_chain(ws: &Workspace, board: &AppleBoard, steps: &[Step]) -> Result<()> {
     let dir = ws.out.join(board.board_id);
@@ -389,8 +473,12 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
     remove_if_present(&boot)?;
     fs::create_dir_all(&boot)?;
 
-    let dtb = format!("t8015-{}.dtb", board.board_id);
-    for (src, dst) in [("Image.gz", "linux"), (dtb.as_str(), dtb.as_str())] {
+    let dtb = board.dtb_name;
+    for (src, dst) in [
+        ("Image.gz", "linux"),
+        (dtb, dtb),
+        (KERNEL_RELEASE, KERNEL_RELEASE),
+    ] {
         fs::copy(kernel.join(src), boot.join(dst)).with_context(|| {
             format!(
                 "{} missing; run `loi build --only kernel`",

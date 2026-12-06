@@ -1,0 +1,5 @@
+# loi-agent runs on the phone as a static binary; rustc's bundled lld links it
+# without a cross C toolchain. `loi build` sets the same through the environment,
+# since it builds from the workspace root where this file isn't read.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

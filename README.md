@@ -4,21 +4,18 @@
 
 ## Architecture
 
-Modeled after OrchardLinux's separation between host boot tooling, kernel/platform layers, private firmware, and OS images:
+`loi` builds everything and writes it to the phone. Booting the phone (DFU, checkm8, PongoOS, m1n1) and talking to it over USB is the job of Orchard's `orchard` command, which `loi` calls instead of reimplementing it.
 
 ```text
-Host Computer (loi CLI)
-  ├─ blacktop/ipsw ──► Pull latest iPhone X IPSW ──► Private Vendor Firmware Bundle
-  │                     (Wi-Fi, BT, Audio/Mic, ISP/Camera, Haptics, GPS/Baseband,
-  │                      Touch, NVMe/ANS2, AVE Video, AOP/Power, GPU/KEXT metadata)
-  ├─ GSI Inspector ──► Validate LineageOS 24 / Android 17 ARM64 GSI (sparse/EROFS/ext4)
-  └─ USB DFU Tethered Boot
-       └─ checkm8 / palera1n
-            └─ PongoOS
-                 └─ m1n1
-                      ├─ [Install] Linux Recovery + loi-agent (RAM, read-only NVMe)
-                      │     └─ USB Serial SSH Bootstrap -> Partition -> Stream GSI + Vendor + Kernel
-                      └─ [Launch]  FAT32 Boot Partition -> Android 17 Kernel + Treble Vendor + LineageOS 24 GSI
+loi build    kernel ─┐  firmware→vendor (per board) ─┐  recovery ─┐  LineageOS 24 ─┐
+                     └──────────────► images (LineageOS system or --gsi, LineageOS vendor)
+                                      boot   (linux, DTB, initrd = first-stage init + vendor ramdisk)
+loi install  orchard run out/recovery/payload      RAM-only Linux + loi-agent on the phone
+             orchard exec -- loi-agent inspect     live GPT -> plan in free space (APFS untouched)
+             orchard push plan.json; loi-agent apply   create loi_boot/vendor/system/userdata
+             orchard push chunk; loi-agent write   vendor.img, system.img in 32 MiB chunks, read back
+             orchard push boot.tar; loi-agent boot-files   BLS entry + linux/initrd/DTB on XBOOTLDR
+loi launch   orchard launch                        DFU -> m1n1 -> default BLS entry -> Android
 ```
 
 ## Workspace Crates
@@ -27,9 +24,10 @@ Host Computer (loi CLI)
 | --- | --- |
 | `crates/loi-core` | Target board descriptors (`d22`/`d221`), release/index TOML manifests, GSI binary format inspector (Android Sparse, EROFS, ext4, XZ, Zstd), APFS-safe GPT partition planner, and `m1n1` boot entry writer |
 | `crates/loi-ipsw` | Wrapper & pipeline for [`blacktop/ipsw`](https://github.com/blacktop/ipsw) to fetch the latest iPhone X IPSW, extract DeviceTree/kernelcache/KEXTs & rootfs firmware blobs, and package a private local `/vendor/firmware` bundle |
-| `crates/loi-boot` | `checkm8 → PongoOS → m1n1` tethered boot orchestrator, USB networking (`172.16.42.1`/`172.16.42.2`), and SSH/serial recovery transport |
-| `crates/loi-cli` | Main `loi` CLI binary (`devices`, `ipsw`, `gsi`, `plan`, `install`, `launch`) |
-| `crates/loi-agent` | Minimal Rust recovery-side agent that runs in RAM on the iPhone X during installation |
+| `crates/loi-boot` | Android boot ramdisk: generic first-stage ramdisk from boot images v0–v4, vendor ramdisk (fstab, modules, firmware), initrd |
+| `crates/loi-image` | System images from raw, Android sparse, xz, zstd or zip into raw filesystem images |
+| `crates/loi-cli` | Main `loi` CLI binary (`build`, `install`, `launch`, `devices`, `ipsw`, `gsi`, `plan`, `boot-entry`) |
+| `crates/loi-agent` | Static aarch64 agent in the RAM recovery: `inspect`, `apply` (GPT via sfdisk, FAT32, userdata wipe), `write`/`zero` (read back and verified), `boot-files` |
 
 ## Companion Repositories
 
@@ -78,9 +76,19 @@ cargo run -p loi-cli -- ipsw bundle --extracted ./out/extracted --board d221 --o
 # Inspect a LineageOS 24 / Android 17 ARM64 GSI image
 cargo run -p loi-cli -- gsi inspect ./lineage-24.0-arm64-bvN.img
 
-# Dry-run tethered launch sequence
-cargo run -p loi-cli -- launch --board d221 --dry-run
+# Simulate an install against a disk snapshot (`loi-agent inspect` output) and print every command
+cargo run -p loi-cli -- install --board d221 --dry-run disk.json
 ```
+
+## Installing
+
+```sh
+loi build --board d221                 # everything, including the recovery
+loi install --board d221               # orchard asks before booting; loi asks before partitioning
+loi launch                             # start it again later
+```
+
+`loi install` needs the phone in DFU mode and enough free space outside APFS (shrink iOS first, see Orchard's `docs/remove-ios.md`). It creates `loi_boot` (unless an Orchard XBOOTLDR exists; it is then shared and other systems' entries stay), `loi_vendor` (1 GiB), `loi_system` (6 GiB) and `loi_userdata` (the rest; Android formats it on first boot). Sizes are `--boot-mib`, `--vendor-mib`, `--system-mib`, `--min-userdata-gib`. The agent refuses a plan if the table changed since it was read, if a planned partition overlaps any existing one, or if a `loi_*` partition already exists. Every chunk is checked by SHA-256 when pushed and read back from the disk after writing. The record of what was installed goes to `out/<board>/install-record.json`.
 
 ## Important Note on IPSW Extraction vs. Drivers
 
