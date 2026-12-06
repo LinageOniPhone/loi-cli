@@ -51,6 +51,37 @@ pub fn local_manifest(remote: &str, projects: &[(&str, &str, String)]) -> String
     xml
 }
 
+/// The branch the manifest repository's HEAD points at: LineageOS moves it to
+/// each new major release, so it names the newest one.
+pub fn default_branch(ls_remote_symref: &str) -> Option<&str> {
+    ls_remote_symref.lines().find_map(|l| {
+        let rest = l.strip_prefix("ref: refs/heads/")?;
+        let (branch, name) = rest.split_once('\t')?;
+        (name.trim() == "HEAD").then_some(branch)
+    })
+}
+
+/// Warns when `[lineage].branch` is not LineageOS's current release. Offline
+/// or unreachable, it says nothing: the build itself will report the problem.
+fn check_latest(cfg: &LineageConfig) {
+    let Ok(out) = Command::new("git")
+        .args(["ls-remote", "--symref", &cfg.manifest, "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    match default_branch(&text) {
+        Some(latest) if latest != cfg.branch => println!(
+            "warning: LineageOS's current release is {latest}, but [lineage].branch is {}; \
+             update loi-workspace.toml (and TARGET_RELEASE) to build the latest",
+            cfg.branch
+        ),
+        Some(latest) => println!("lineage: {latest} is LineageOS's current release"),
+        None => {}
+    }
+}
+
 fn head(checkout: &Path) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -83,6 +114,7 @@ impl LineageBuild<'_> {
             "`repo` is not on PATH; install it (https://source.android.com/docs/setup/download)",
         )?;
         let cfg = self.config;
+        check_latest(cfg);
         fs::create_dir_all(&self.tree)?;
         if !self.tree.join(".repo").is_dir() {
             self.sh(&format!(
@@ -139,6 +171,13 @@ impl LineageBuild<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_default_branch_from_ls_remote() {
+        let out = "ref: refs/heads/lineage-24.0\tHEAD\n4843590fdd7a\tHEAD\n";
+        assert_eq!(default_branch(out), Some("lineage-24.0"));
+        assert_eq!(default_branch("4843590fdd7a\tHEAD\n"), None);
+    }
 
     #[test]
     fn local_manifest_pins_workspace_commits() {
