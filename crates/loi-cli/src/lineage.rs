@@ -1,0 +1,157 @@
+//! LineageOS 24 source build of the iPhone X products (`lineage_d22`, `lineage_d221`).
+//!
+//! The repo client gets a local manifest adding `loi-device-d22` and
+//! `loi-vendor-a11` at the commits the workspace's submodules pin, so the
+//! LineageOS build always matches the rest of `loi build`. Its `vendor.img`
+//! (HAL services, compiled SELinux policy, VINTF) is what any GSI boots on.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, ensure};
+use loi_core::AppleBoard;
+use serde::Deserialize;
+
+/// Images collected from `out/target/product/<board>/`.
+pub const IMAGES: [&str; 3] = ["system.img", "vendor.img", "ramdisk.img"];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageConfig {
+    /// repo client, relative to the workspace (created on first build).
+    pub tree: PathBuf,
+    pub manifest: String,
+    pub branch: String,
+    /// TARGET_RELEASE of the branch (lineage-24.0: `cp2a`).
+    pub release: String,
+    pub variant: String,
+    /// Git base URL of the LinageOniPhone repositories.
+    pub remote: String,
+}
+
+/// One of our repositories placed into the LineageOS tree.
+pub struct Project<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+    pub checkout: &'a Path,
+}
+
+pub fn local_manifest(remote: &str, projects: &[(&str, &str, String)]) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Written by `loi build`: the iPhone X device and vendor trees at the workspace's pins. -->\n<manifest>\n",
+    );
+    xml.push_str(&format!("  <remote name=\"loi\" fetch=\"{remote}\" />\n"));
+    for (name, path, revision) in projects {
+        xml.push_str(&format!(
+            "  <project name=\"{name}\" path=\"{path}\" remote=\"loi\" revision=\"{revision}\" upstream=\"main\" dest-branch=\"main\" />\n"
+        ));
+    }
+    xml.push_str("</manifest>\n");
+    xml
+}
+
+fn head(checkout: &Path) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .context("failed to run git")?;
+    ensure!(
+        out.status.success(),
+        "{} is not a git checkout",
+        checkout.display()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+pub struct LineageBuild<'a> {
+    pub config: &'a LineageConfig,
+    pub tree: PathBuf,
+    pub projects: [Project<'a>; 2],
+    pub boards: &'a [AppleBoard],
+    pub jobs: usize,
+    /// Per-board image destination: `<out>/<board>/lineage/`.
+    pub out: &'a Path,
+    pub log: File,
+}
+
+impl LineageBuild<'_> {
+    pub fn run(self) -> Result<()> {
+        which::which("repo").context(
+            "`repo` is not on PATH; install it (https://source.android.com/docs/setup/download)",
+        )?;
+        let cfg = self.config;
+        fs::create_dir_all(&self.tree)?;
+        if !self.tree.join(".repo").is_dir() {
+            self.sh(&format!(
+                "repo init -u {} -b {} --depth=1 --git-lfs --no-clone-bundle",
+                cfg.manifest, cfg.branch
+            ))?;
+        }
+
+        let pins = self
+            .projects
+            .iter()
+            .map(|p| Ok((p.name, p.path, head(p.checkout)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let manifests = self.tree.join(".repo/local_manifests");
+        fs::create_dir_all(&manifests)?;
+        fs::write(
+            manifests.join("loi.xml"),
+            local_manifest(&cfg.remote, &pins),
+        )?;
+
+        self.sh(&format!(
+            "repo sync -c -j{} --no-tags --no-clone-bundle --optimized-fetch --force-sync",
+            self.jobs
+        ))?;
+        for board in self.boards {
+            let id = board.board_id;
+            // One shared OUT_DIR: the second product reuses most of the first build.
+            self.sh(&format!(
+                "source build/envsetup.sh && lunch lineage_{id}-{}-{} && m -j{}",
+                cfg.release, cfg.variant, self.jobs
+            ))?;
+            let product = self.tree.join("out/target/product").join(id);
+            let dest = self.out.join(id).join("lineage");
+            fs::create_dir_all(&dest)?;
+            for image in IMAGES {
+                fs::copy(product.join(image), dest.join(image))
+                    .with_context(|| format!("LineageOS did not produce {id}/{image}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sh(&self, script: &str) -> Result<()> {
+        crate::build::exec(
+            Command::new("bash")
+                .arg("-c")
+                .arg(script)
+                .current_dir(&self.tree),
+            Some(self.log.try_clone()?),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_manifest_pins_workspace_commits() {
+        let xml = local_manifest(
+            "https://github.com/LinageOniPhone/",
+            &[("loi-device-d22", "device/apple/d22", "abc123".into())],
+        );
+        assert!(
+            xml.contains(r#"<remote name="loi" fetch="https://github.com/LinageOniPhone/" />"#)
+        );
+        assert!(xml.contains(
+            r#"<project name="loi-device-d22" path="device/apple/d22" remote="loi" revision="abc123" upstream="main""#
+        ));
+        assert!(xml.trim_end().ends_with("</manifest>"));
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "loi-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Turn LineageOS / GSI system images (zip, xz, zstd, Android sparse) into raw partition images"
+
+[lints]
+workspace = true
+
+[dependencies]
+loi-core = { path = "../loi-core" }
+lzma-rs = { workspace = true }
+ruzstd = { workspace = true }
+tempfile = { workspace = true }
+zip = { workspace = true }

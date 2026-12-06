@@ -11,6 +11,7 @@ pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
 pub const EXT_SUPER_MAGIC: u16 = 0xEF53;
 const XZ_MAGIC: [u8; 6] = [0xFD, b'7', b'z', b'X', b'Z', 0x00];
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZIP_MAGIC: [u8; 4] = [b'P', b'K', 0x03, 0x04];
 
 #[derive(Debug, Error)]
 pub enum GsiError {
@@ -28,6 +29,8 @@ pub enum GsiFormat {
     RawExt4,
     CompressedXz,
     CompressedZstd,
+    /// Zip archive (e.g. Google's GSI downloads) holding `system.img`.
+    Zip,
     UnknownRaw,
 }
 
@@ -83,8 +86,11 @@ pub fn detect_format(header: &[u8]) -> (GsiFormat, Option<SparseHeader>) {
     if header.len() >= XZ_MAGIC.len() && header[..XZ_MAGIC.len()] == XZ_MAGIC {
         return (GsiFormat::CompressedXz, None);
     }
-    if header.len() >= ZSTD_MAGIC.len() && header[..ZSTD_MAGIC.len()] == ZSTD_MAGIC {
+    if header.starts_with(&ZSTD_MAGIC) {
         return (GsiFormat::CompressedZstd, None);
+    }
+    if header.starts_with(&ZIP_MAGIC) {
+        return (GsiFormat::Zip, None);
     }
     if header.len() >= 1028 {
         let erofs_magic =
@@ -130,7 +136,7 @@ pub fn inspect_gsi(path: &Path) -> Result<GsiReport, GsiError> {
         (GsiFormat::AndroidSparse, Some(hdr)) => Some(hdr.expanded_bytes),
         (GsiFormat::RawErofs | GsiFormat::RawExt4 | GsiFormat::UnknownRaw, _) => Some(file_bytes),
         (GsiFormat::AndroidSparse, None)
-        | (GsiFormat::CompressedXz | GsiFormat::CompressedZstd, _) => None,
+        | (GsiFormat::CompressedXz | GsiFormat::CompressedZstd | GsiFormat::Zip, _) => None,
     };
 
     let mut notes = Vec::new();
@@ -144,14 +150,17 @@ pub fn inspect_gsi(path: &Path) -> Result<GsiReport, GsiError> {
         GsiFormat::RawExt4 => {
             notes.push("Raw ext4 system image detected; directly writable to the Android system partition.".into());
         }
-        GsiFormat::CompressedXz | GsiFormat::CompressedZstd => {
-            notes.push("Compressed GSI archive detected; decompress before streaming or let loi stream-decompress on host.".into());
+        GsiFormat::CompressedXz | GsiFormat::CompressedZstd | GsiFormat::Zip => {
+            notes.push(
+                "Compressed GSI detected; `loi build --gsi` unpacks it to a raw system image."
+                    .into(),
+            );
         }
         GsiFormat::UnknownRaw => {
             notes.push("Unrecognized filesystem header; verify this is an ARM64 AB/system-as-root LineageOS 24 GSI.".into());
         }
     }
-    notes.push("Target Apple A11 kernel uses 16 KiB pages; Android 15+/LineageOS 24 ARM64 16 KiB-aligned GSIs are recommended.".into());
+    notes.push("The Apple A11 kernel uses 16 KiB pages, so only Android 15+ arm64 GSIs can boot; the GSI's Android version must be at least the vendor image's (LineageOS 24 = Android 17).".into());
 
     Ok(GsiReport {
         path: path.display().to_string(),

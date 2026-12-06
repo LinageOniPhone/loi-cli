@@ -39,15 +39,21 @@ Host Computer (loi CLI)
 
 ## Building everything
 
-`loi build` builds a [loi-workspace](https://github.com/LinageOniPhone/loi-workspace) checkout, which holds every component as a submodule. It runs the kernel build (`loi-kbuild`) at the same time as one firmware-then-vendor chain per board (`loi ipsw prepare`, then `loi-vendor-pack stage`). Every component's cargo build shares one `target/` directory.
+`loi build` builds a [loi-workspace](https://github.com/LinageOniPhone/loi-workspace) checkout, which holds every component as a submodule. It runs the kernel build (`loi-kbuild`) at the same time as one firmware-then-vendor chain per board (`loi ipsw prepare`, then `loi-vendor-pack stage`). When those finish, it assembles each board's boot files: `linux` (Image.gz), the DTB, and an `initrd` made of Android's generic first-stage ramdisk followed by a vendor ramdisk (fstab, every kernel module with Android `modules.dep`/`modules.load`, and the board firmware). Every component's cargo build shares one `target/` directory.
 
 ```sh
 loi build                                  # kernel + firmware + vendor, d22 and d221
 loi build --only kernel --jobs 16
 loi build --board d221 --only firmware --only vendor
+loi build --only boot --generic-ramdisk ~/Downloads/init_boot.img
+loi build --only images --only boot --gsi ~/Downloads/gsi.img.xz
 ```
 
-Outputs go to `out/kernel/artifacts/` and `out/<board>/{firmware,vendor}/`, and each job logs to `out/logs/<job>.log`.
+The `lineage` step builds LineageOS 24 (`lineage_<board>-cp2a-userdebug`) in the repo client named in `[lineage]` of `loi-workspace.toml`, after adding the device and vendor trees at the workspace's pinned commits. `images` stages raw `system.img` and `vendor.img` for flashing. The system image is the LineageOS one, or a GSI given with `--gsi`; `loi-image` unpacks zip, xz, zstd and Android sparse layers in pure Rust. The vendor image always comes from the LineageOS build.
+
+Outputs go to `out/kernel/artifacts/` and `out/<board>/{firmware,vendor,lineage,images,boot}/`, and each job logs to `out/logs/<job>.log`.
+
+The generic ramdisk is Android's first-stage `init`. By default it is the LineageOS build's `ramdisk.img`. You can instead pass an `init_boot.img` (or `boot.img`) of the GSI's Android version; `loi` extracts the ramdisk from boot image headers v0–v4. Without it, `loi build` writes only `vendor-ramdisk.cpio.gz`.
 
 ## Quick Start
 

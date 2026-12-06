@@ -3,8 +3,12 @@
 //!
 //! Each component keeps its own tool (`loi-kbuild`, `loi-vendor-pack`) and
 //! `loi` only orchestrates them, so no build logic lives in two places.
-//! Independent jobs run in parallel: the kernel build alongside one
-//! firmware -> vendor chain per board. Every job logs to `out/logs/<job>.log`.
+//! Independent jobs run in parallel: the kernel build, one firmware -> vendor
+//! chain per board, and the LineageOS 24 source build. Once those finish, each
+//! board's flashable images (LineageOS system, or a GSI, over the LineageOS
+//! vendor) and boot files (kernel, DTB, Android initrd) are assembled, also in
+//! parallel.
+//! Every job logs to `out/logs/<job>.log`.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -14,8 +18,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
+use loi_boot::ramdisk::{VendorRamdisk, generic_ramdisk, initrd};
 use loi_core::AppleBoard;
 use loi_ipsw::prepare_orchard_firmware;
+
+use crate::lineage::{LineageBuild, LineageConfig, Project};
 use serde::Deserialize;
 
 pub const MANIFEST: &str = "loi-workspace.toml";
@@ -28,18 +35,37 @@ pub enum Step {
     Firmware,
     /// Staged /vendor tree per board (loi-vendor-pack)
     Vendor,
+    /// LineageOS 24 source build: system, vendor and ramdisk images per board
+    Lineage,
+    /// Raw system.img (LineageOS, or --gsi) and vendor.img per board, ready to flash
+    Images,
+    /// Boot partition files per board: linux, DTB, initrd (generic + vendor ramdisk)
+    Boot,
 }
+
+const ALL_STEPS: [Step; 6] = [
+    Step::Kernel,
+    Step::Firmware,
+    Step::Vendor,
+    Step::Lineage,
+    Step::Images,
+    Step::Boot,
+];
+/// Board-independent fstab shared by first-stage init and /vendor.
+const FSTAB: &str = "etc/fstab.apple_a11";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
     components: Components,
     build: BuildDefaults,
+    lineage: Option<LineageConfig>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Components {
     kernel: PathBuf,
     vendor: PathBuf,
+    device: PathBuf,
     orchard: PathBuf,
 }
 
@@ -47,6 +73,9 @@ struct Components {
 struct BuildDefaults {
     out: PathBuf,
     boards: Vec<String>,
+    /// Android `init_boot.img` (or bare ramdisk) providing first-stage init.
+    #[serde(default)]
+    generic_ramdisk: Option<PathBuf>,
 }
 
 pub struct BuildRequest {
@@ -54,15 +83,22 @@ pub struct BuildRequest {
     pub boards: Vec<String>,
     pub steps: Vec<Step>,
     pub jobs: Option<usize>,
+    pub generic_ramdisk: Option<PathBuf>,
+    /// Boot this GSI (any format loi-image unpacks) instead of LineageOS's system.img.
+    pub gsi: Option<PathBuf>,
 }
 
 /// Paths resolved against the workspace root.
 struct Workspace {
     kernel: PathBuf,
     vendor: PathBuf,
+    device: PathBuf,
     orchard: PathBuf,
     out: PathBuf,
     target: PathBuf,
+    generic_ramdisk: Option<PathBuf>,
+    gsi: Option<PathBuf>,
+    lineage: Option<(LineageConfig, PathBuf)>,
 }
 
 impl Workspace {
@@ -95,10 +131,19 @@ pub fn run(req: BuildRequest) -> Result<()> {
     let ws = Workspace {
         kernel: root.join(&manifest.components.kernel),
         vendor: root.join(&manifest.components.vendor),
+        device: root.join(&manifest.components.device),
         orchard: root.join(&manifest.components.orchard),
         out: root.join(&manifest.build.out),
         // One target dir for every component so shared crates compile once.
         target: root.join("target"),
+        generic_ramdisk: req
+            .generic_ramdisk
+            .or_else(|| manifest.build.generic_ramdisk.map(|p| root.join(p))),
+        gsi: req.gsi,
+        lineage: manifest.lineage.map(|cfg| {
+            let tree = root.join(&cfg.tree);
+            (cfg, tree)
+        }),
     };
     let boards: Vec<AppleBoard> = if req.boards.is_empty() {
         &manifest.build.boards
@@ -108,8 +153,9 @@ pub fn run(req: BuildRequest) -> Result<()> {
     .iter()
     .map(|b| AppleBoard::lookup(b).map_err(anyhow::Error::from))
     .collect::<Result<_>>()?;
+    let req_steps_explicit = !req.steps.is_empty();
     let steps = if req.steps.is_empty() {
-        vec![Step::Kernel, Step::Firmware, Step::Vendor]
+        ALL_STEPS.to_vec()
     } else {
         req.steps
     };
@@ -117,6 +163,12 @@ pub fn run(req: BuildRequest) -> Result<()> {
         .jobs
         .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
     let want = |s| steps.contains(&s);
+    if want(Step::Lineage) && ws.lineage.is_none() {
+        if req_steps_explicit {
+            bail!("--only lineage needs a [lineage] section in {MANIFEST}");
+        }
+        println!("skipping lineage: no [lineage] section in {MANIFEST}");
+    }
 
     for (step, dir) in [(Step::Kernel, &ws.kernel), (Step::Vendor, &ws.vendor)] {
         if want(step) {
@@ -135,30 +187,66 @@ pub fn run(req: BuildRequest) -> Result<()> {
     }
 
     let started = Instant::now();
-    let results: Vec<(String, Result<()>)> = thread::scope(|s| {
-        let mut handles = Vec::new();
-        if want(Step::Kernel) {
-            handles.push(("kernel".to_string(), s.spawn(|| kernel(&ws, jobs))));
-        }
+    let mut jobs_run: Vec<Job> = Vec::new();
+    if want(Step::Kernel) {
+        jobs_run.push(("kernel".into(), Box::new(|| kernel(&ws, jobs))));
+    }
+    if want(Step::Firmware) || want(Step::Vendor) {
         for board in &boards {
-            let ws = &ws;
-            let steps = &steps;
-            handles.push((
-                board.board_id.to_string(),
-                s.spawn(move || board_chain(ws, board, steps)),
+            let (ws, steps) = (&ws, &steps);
+            jobs_run.push((
+                board.board_id.into(),
+                Box::new(move || board_chain(ws, board, steps)),
             ));
         }
-        handles
-            .into_iter()
-            .map(|(name, h)| {
-                let result = h
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("{name} job panicked")));
-                (name, result)
-            })
-            .collect()
-    });
-
+    }
+    if want(Step::Lineage)
+        && let Some((config, tree)) = &ws.lineage
+    {
+        let build = LineageBuild {
+            config,
+            tree: tree.clone(),
+            projects: [
+                Project {
+                    name: "loi-device-d22",
+                    path: "device/apple/d22",
+                    checkout: &ws.device,
+                },
+                Project {
+                    name: "loi-vendor-a11",
+                    path: "vendor/apple/a11",
+                    checkout: &ws.vendor,
+                },
+            ],
+            boards: &boards,
+            jobs,
+            out: &ws.out,
+            log: ws.log("lineage")?,
+        };
+        jobs_run.push(("lineage".into(), Box::new(move || build.run())));
+    }
+    let mut results = parallel(jobs_run);
+    if !results.iter().all(|(_, r)| r.is_ok()) {
+        println!("skipping images/boot: an earlier job failed");
+    } else {
+        let mut later: Vec<Job> = Vec::new();
+        for board in &boards {
+            let ws = &ws;
+            if want(Step::Images) {
+                later.push((
+                    format!("{}-images", board.board_id),
+                    Box::new(move || images(ws, board)),
+                ));
+            }
+            if want(Step::Boot) {
+                later.push((
+                    format!("{}-boot", board.board_id),
+                    Box::new(move || boot(ws, board)),
+                ));
+            }
+        }
+        results.extend(parallel(later));
+    }
     let mut failed = 0;
     for (name, result) in &results {
         match result {
@@ -178,6 +266,27 @@ pub fn run(req: BuildRequest) -> Result<()> {
     );
     ensure!(failed == 0, "{failed} build job(s) failed");
     Ok(())
+}
+
+type Job<'a> = (String, Box<dyn FnOnce() -> Result<()> + Send + 'a>);
+
+/// Runs every job on its own thread and returns their results in order.
+fn parallel(jobs: Vec<Job<'_>>) -> Vec<(String, Result<()>)> {
+    thread::scope(|s| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(name, job)| (name, s.spawn(job)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|(name, h)| {
+                let result = h
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("{name} job panicked")));
+                (name, result)
+            })
+            .collect()
+    })
 }
 
 fn find_root(start: &Path) -> Result<PathBuf> {
@@ -243,6 +352,87 @@ fn board_chain(ws: &Workspace, board: &AppleBoard, steps: &[Step]) -> Result<()>
     Ok(())
 }
 
+/// Raw `system.img` and `vendor.img` for the loi_system / loi_vendor partitions.
+/// The vendor always comes from the LineageOS build; the system is LineageOS's
+/// unless a GSI is given.
+fn images(ws: &Workspace, board: &AppleBoard) -> Result<()> {
+    let board_dir = ws.out.join(board.board_id);
+    let lineage = board_dir.join("lineage");
+    let dest = board_dir.join("images");
+    remove_if_present(&dest)?;
+    let vendor = lineage.join("vendor.img");
+    ensure!(
+        vendor.is_file(),
+        "{} missing: the vendor image (HALs, SELinux policy, VINTF) comes from the LineageOS \
+         build; run `loi build --only lineage`",
+        vendor.display()
+    );
+    let system = ws.gsi.clone().unwrap_or_else(|| lineage.join("system.img"));
+    for (src, name) in [(&system, "system.img"), (&vendor, "vendor.img")] {
+        let layers = loi_image::materialize(src, &dest.join(name))
+            .with_context(|| format!("unpacking {}", src.display()))?;
+        println!(
+            "{}: {name} <- {} ({layers:?})",
+            board.board_id,
+            src.display()
+        );
+    }
+    Ok(())
+}
+
+/// Boot partition files for one board, laid out as Orchard's BLS entries
+/// reference them (`linux`, `initrd`, `<dtb>`); `loi install` writes the entry.
+fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
+    let kernel = ws.out.join("kernel/artifacts");
+    let board_dir = ws.out.join(board.board_id);
+    let boot = board_dir.join("boot");
+    remove_if_present(&boot)?;
+    fs::create_dir_all(&boot)?;
+
+    let dtb = format!("t8015-{}.dtb", board.board_id);
+    for (src, dst) in [("Image.gz", "linux"), (dtb.as_str(), dtb.as_str())] {
+        fs::copy(kernel.join(src), boot.join(dst)).with_context(|| {
+            format!(
+                "{} missing; run `loi build --only kernel`",
+                kernel.join(src).display()
+            )
+        })?;
+    }
+
+    let firmware = board_dir.join("firmware/vendor/firmware");
+    let vendor = VendorRamdisk {
+        fstab: &ws.vendor.join(FSTAB),
+        modules: &kernel.join("ramdisk-modules"),
+        firmware: firmware.is_dir().then_some(firmware.as_path()),
+    }
+    .build()
+    .context("building the vendor ramdisk")?;
+    fs::write(boot.join("vendor-ramdisk.cpio.gz"), &vendor)?;
+
+    // An explicit ramdisk wins (match it to the GSI's Android version); otherwise
+    // use first-stage init from the LineageOS build.
+    let lineage_ramdisk = board_dir.join("lineage/ramdisk.img");
+    let generic_path = match &ws.generic_ramdisk {
+        Some(path) => path.clone(),
+        None if lineage_ramdisk.is_file() => lineage_ramdisk,
+        None => {
+            println!(
+                "{}: wrote vendor-ramdisk.cpio.gz only; build LineageOS (`--only lineage`) or pass \
+                 --generic-ramdisk <init_boot.img> for a bootable initrd",
+                board.board_id
+            );
+            return Ok(());
+        }
+    };
+    let image = fs::read(&generic_path)
+        .with_context(|| format!("failed to read {}", generic_path.display()))?;
+    fs::write(
+        boot.join("initrd"),
+        initrd(generic_ramdisk(&image)?, &vendor),
+    )?;
+    Ok(())
+}
+
 fn remove_if_present(path: &Path) -> Result<()> {
     if path.symlink_metadata().is_ok() {
         fs::remove_dir_all(path).with_context(|| format!("failed to clear {}", path.display()))?;
@@ -251,7 +441,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 /// Runs `cmd`, sending output to `log` when given (parallel jobs) or the terminal.
-fn exec(cmd: &mut Command, log: Option<File>) -> Result<()> {
+pub(crate) fn exec(cmd: &mut Command, log: Option<File>) -> Result<()> {
     if let Some(log) = log {
         cmd.stdout(log.try_clone()?).stderr(log);
     }

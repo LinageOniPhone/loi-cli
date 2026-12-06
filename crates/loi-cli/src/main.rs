@@ -1,4 +1,5 @@
 mod build;
+mod lineage;
 
 use std::fs;
 use std::path::PathBuf;
@@ -39,6 +40,13 @@ enum Commands {
         /// Parallel make jobs for the kernel (default: all CPUs)
         #[arg(long, short)]
         jobs: Option<usize>,
+        /// Android init_boot.img (or bare ramdisk) with first-stage init; defaults to
+        /// the LineageOS build's ramdisk.img. Match it to the GSI's Android version.
+        #[arg(long)]
+        generic_ramdisk: Option<PathBuf>,
+        /// Boot this GSI (raw, sparse, .xz, .zst or .zip) instead of LineageOS's system
+        #[arg(long)]
+        gsi: Option<PathBuf>,
     },
     /// Show supported iPhone X variants and hardware subsystem bridge status
     Devices {
@@ -193,11 +201,15 @@ fn main() -> Result<()> {
             boards,
             steps,
             jobs,
+            generic_ramdisk,
+            gsi,
         } => build::run(build::BuildRequest {
             workspace,
             boards,
             steps,
             jobs,
+            generic_ramdisk,
+            gsi,
         })?,
         Commands::Devices { board, json } => {
             let boards = match board {
