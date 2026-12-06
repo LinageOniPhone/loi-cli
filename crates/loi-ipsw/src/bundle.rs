@@ -30,11 +30,33 @@ pub struct FirmwareBundleManifest {
     pub blobs: Vec<BundledBlob>,
 }
 
-fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
-    let data = fs::read(path)?;
-    let bytes = data.len() as u64;
-    let digest = Sha256::digest(&data);
-    Ok((bytes, hex::encode(digest)))
+pub(crate) fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let bytes = io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok((bytes, hex::encode(hasher.finalize())))
+}
+
+pub(crate) fn write_manifest(
+    output: &Path,
+    board: &AppleBoard,
+    blobs: Vec<BundledBlob>,
+) -> io::Result<FirmwareBundleManifest> {
+    let mut subsystem_counts = BTreeMap::new();
+    for blob in &blobs {
+        let key = format!("{:?}", blob.subsystem).to_ascii_lowercase();
+        *subsystem_counts.entry(key).or_insert(0) += 1;
+    }
+    let manifest = FirmwareBundleManifest {
+        schema: 1,
+        board_id: board.board_id.into(),
+        product_type: board.product_type.into(),
+        private_only: true,
+        subsystem_counts,
+        blobs,
+    };
+    let manifest_toml = toml::to_string_pretty(&manifest).map_err(io::Error::other)?;
+    fs::write(output.join("firmware-manifest.toml"), manifest_toml)?;
+    Ok(manifest)
 }
 
 /// Scans an IPSW extraction directory with `walkdir`, classifies hardware firmware blobs across
@@ -49,7 +71,6 @@ pub fn build_vendor_firmware_bundle(
     fs::create_dir_all(output_dir)?;
 
     let mut blobs = Vec::new();
-    let mut subsystem_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for entry in WalkDir::new(extracted_dir).sort_by_file_name() {
         let entry = entry.map_err(io::Error::other)?;
@@ -84,9 +105,6 @@ pub fn build_vendor_firmware_bundle(
         fs::copy(file, &dest)?;
         let (bytes, sha256) = sha256_file(&dest)?;
 
-        let key = format!("{subsystem:?}").to_ascii_lowercase();
-        *subsystem_counts.entry(key).or_insert(0) += 1;
-
         blobs.push(BundledBlob {
             subsystem,
             source_relative: rel,
@@ -97,20 +115,7 @@ pub fn build_vendor_firmware_bundle(
         });
     }
 
-    let manifest = FirmwareBundleManifest {
-        schema: 1,
-        board_id: board.board_id.into(),
-        product_type: board.product_type.into(),
-        private_only: true,
-        subsystem_counts,
-        blobs,
-    };
-
-    let manifest_toml = toml::to_string_pretty(&manifest)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    fs::write(output_dir.join("firmware-manifest.toml"), manifest_toml)?;
-
-    Ok(manifest)
+    write_manifest(output_dir, board, blobs)
 }
 
 #[cfg(test)]

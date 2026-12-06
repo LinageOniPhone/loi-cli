@@ -1,3 +1,5 @@
+mod build;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -8,7 +10,7 @@ use loi_core::{
     AppleBoard, DiskSnapshot, M1n1BootEntry, PartitionPlanRequest, inspect_gsi,
     plan_android_layout, render_boot_cfg, supported_boards,
 };
-use loi_ipsw::{IpswRunner, build_vendor_firmware_bundle, parse_im4p};
+use loi_ipsw::{IpswRunner, build_vendor_firmware_bundle, parse_im4p, prepare_orchard_firmware};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,6 +25,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Build kernel, firmware and vendor trees for a loi-workspace checkout, in parallel
+    Build {
+        /// loi-workspace root (default: nearest loi-workspace.toml above the current directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Boards to build (default: [build].boards in loi-workspace.toml)
+        #[arg(long = "board")]
+        boards: Vec<String>,
+        /// Steps to run (default: all)
+        #[arg(long = "only", value_enum)]
+        steps: Vec<build::Step>,
+        /// Parallel make jobs for the kernel (default: all CPUs)
+        #[arg(long, short)]
+        jobs: Option<usize>,
+    },
     /// Show supported iPhone X variants and hardware subsystem bridge status
     Devices {
         /// Optional board filter (d22, d221, iPhone10,3, iPhone10,6)
@@ -118,12 +135,26 @@ enum IpswCommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Stage extracted IPSW blobs into a private /vendor/firmware bundle + manifest
+    /// Collect candidate IPSW blobs for driver research
     Bundle {
         #[arg(long)]
         extracted: PathBuf,
         #[arg(long, default_value = "d221")]
         board: String,
+        #[arg(long, default_value = "./out/firmware-bundle")]
+        output: PathBuf,
+    },
+    /// Build and verify board firmware with the Orchard peripheral recipe
+    Prepare {
+        #[arg(long, default_value = "d221")]
+        board: String,
+        /// OrchardLinux/orchard checkout containing the board recipe and launcher
+        #[arg(long)]
+        orchard: PathBuf,
+        /// Existing Orchard fw build output root for offline staging
+        #[arg(long)]
+        prepared: Option<PathBuf>,
+        /// New directory for the private vendor bundle
         #[arg(long, default_value = "./out/firmware-bundle")]
         output: PathBuf,
     },
@@ -157,6 +188,17 @@ enum GsiCommands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Build {
+            workspace,
+            boards,
+            steps,
+            jobs,
+        } => build::run(build::BuildRequest {
+            workspace,
+            boards,
+            steps,
+            jobs,
+        })?,
         Commands::Devices { board, json } => {
             let boards = match board {
                 Some(query) => vec![AppleBoard::lookup(&query)?],
@@ -188,6 +230,23 @@ fn main() -> Result<()> {
             }
         }
         Commands::Ipsw { action } => match action {
+            IpswCommands::Prepare {
+                board,
+                orchard,
+                prepared,
+                output,
+            } => {
+                let board = AppleBoard::lookup(&board)?;
+                let manifest =
+                    prepare_orchard_firmware(&orchard, &board, &output, prepared.as_deref())?;
+                println!(
+                    "Verified {} firmware files for {} ({}) in {}",
+                    manifest.blobs.len(),
+                    manifest.board_id,
+                    manifest.product_type,
+                    output.display()
+                );
+            }
             IpswCommands::Fetch {
                 board,
                 output,
@@ -351,7 +410,7 @@ fn main() -> Result<()> {
                 println!("Private IPSW firmware bundle: {}", fw.display());
             } else {
                 println!(
-                    "Warning: no --firmware-bundle supplied; run `loi ipsw fetch/extract/bundle` to include Wi-Fi/BT/Touch/AOP/PMP/GPU/Audio/ISP/Haptics/GNSS firmware."
+                    "Warning: no --firmware-bundle supplied. Use `loi ipsw prepare` for the board's Orchard firmware."
                 );
             }
             let cfg = BootTransportConfig {

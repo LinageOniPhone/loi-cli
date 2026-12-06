@@ -40,6 +40,9 @@ impl M1n1BootEntry {
                 "rootwait".into(),
                 "init=/init".into(),
                 "androidboot.hardware=apple_a11".into(),
+                // First-stage init creates /dev/block/by-name/* for this controller
+                // (t8015.dtsi: soc { nvme@259cc0000 }).
+                "androidboot.boot_devices=soc/259cc0000.nvme".into(),
                 format!("androidboot.product.model=iPhoneX-{board_id}"),
                 "androidboot.selinux=permissive".into(),
                 "androidboot.init_fatal_reboot_target=recovery".into(),
@@ -100,5 +103,6 @@ mod tests {
         );
         assert!(rendered.contains("root=PARTUUID=4d6c1a2b-1111-2222-3333-444455556666"));
         assert!(rendered.contains("androidboot.hardware=apple_a11"));
+        assert!(rendered.contains("androidboot.boot_devices=soc/259cc0000.nvme"));
     }
 }

@@ -37,6 +37,18 @@ Host Computer (loi CLI)
 - [`LinageOniPhone/loi-vendor-a11`](https://github.com/LinageOniPhone/loi-vendor-a11) — Project Treble `vendor` partition, VINTF manifests, and mainline-Linux Android HAL bridges (GPU/CPU, Wi-Fi, BT, Audio/Mic, Camera, Haptics, GPS)
 - [`LinageOniPhone/loi-device-d22`](https://github.com/LinageOniPhone/loi-device-d22) — LineageOS 24 (`android-17`) device tree & notch/display overlays for iPhone X (`d22`/`d221`)
 
+## Building everything
+
+`loi build` builds a [loi-workspace](https://github.com/LinageOniPhone/loi-workspace) checkout, which holds every component as a submodule. It runs the kernel build (`loi-kbuild`) at the same time as one firmware-then-vendor chain per board (`loi ipsw prepare`, then `loi-vendor-pack stage`). Every component's cargo build shares one `target/` directory.
+
+```sh
+loi build                                  # kernel + firmware + vendor, d22 and d221
+loi build --only kernel --jobs 16
+loi build --board d221 --only firmware --only vendor
+```
+
+Outputs go to `out/kernel/artifacts/` and `out/<board>/{firmware,vendor}/`, and each job logs to `out/logs/<job>.log`.
+
 ## Quick Start
 
 ```sh
@@ -46,7 +58,13 @@ cargo test --workspace
 # List supported iPhone X models and subsystem bridge status
 cargo run -p loi-cli -- devices
 
-# Pull the latest iPhone X IPSW via blacktop/ipsw and stage private firmware
+# Recommended: build the board's verified peripheral firmware with Orchard's recipe
+# (needs the `orchard` command from OrchardLinux/tools on PATH and an orchard checkout).
+# Every output is checked against the recipe's SHA-256 before anything is published;
+# the bundle is private (0700) and must never be committed or redistributed.
+cargo run -p loi-cli -- ipsw prepare --board d221 --orchard ../orchard --output ./out/firmware-d221
+
+# Research only: pull the latest iPhone X IPSW via blacktop/ipsw and collect candidate blobs
 cargo run -p loi-cli -- ipsw fetch --board d221 --output ./out/ipsw
 cargo run -p loi-cli -- ipsw extract --ipsw ./out/ipsw/iPhone10,6_latest.ipsw --board d221 --output ./out/extracted
 cargo run -p loi-cli -- ipsw bundle --extracted ./out/extracted --board d221 --output ./out/firmware-bundle

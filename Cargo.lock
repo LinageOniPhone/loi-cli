@@ -311,7 +311,10 @@ dependencies = [
  "loi-boot",
  "loi-core",
  "loi-ipsw",
+ "serde",
  "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -333,6 +336,7 @@ dependencies = [
  "hex",
  "loi-core",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
