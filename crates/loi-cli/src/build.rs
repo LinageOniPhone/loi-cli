@@ -578,10 +578,18 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
     }
 
     let firmware = board_dir.join("firmware/vendor/firmware");
+    let adb_debug_prop = ws.lineage.as_ref().and_then(|(_, lineage_dir)| {
+        let p = lineage_dir
+            .join("out/target/product")
+            .join(board.board_id)
+            .join("debug_ramdisk/adb_debug.prop");
+        p.is_file().then_some(p)
+    });
     let vendor = VendorRamdisk {
         fstab: &ws.vendor.join(FSTAB),
         modules: &kernel.join("ramdisk-modules"),
         firmware: firmware.is_dir().then_some(firmware.as_path()),
+        adb_debug_prop: adb_debug_prop.as_deref(),
     }
     .build()
     .context("building the vendor ramdisk")?;

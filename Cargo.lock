@@ -447,6 +447,7 @@ dependencies = [
  "loi-core",
  "loi-image",
  "loi-ipsw",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

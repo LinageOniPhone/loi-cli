@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::build::{self, RECOVERY_PAYLOAD};
 
 /// What was installed (entry, PARTUUIDs), kept in `out/<board>/`.
-const RECORD: &str = "install-record.json";
+pub const RECORD: &str = "install-record.json";
 
 /// The phone, as `loi install` talks to it.
 pub trait Device {
@@ -255,10 +255,16 @@ pub struct InstallRequest {
     pub workspace: Option<PathBuf>,
     pub board: String,
     pub layout: PartitionPlanRequest,
-    /// Simulate against this disk snapshot (JSON) instead of a phone.
+    /// Simulate against a disk snapshot JSON (`loi-agent inspect` output) instead of a phone.
     pub dry_run_disk: Option<PathBuf>,
     /// The recovery is already running; don't `orchard run` it.
     pub no_boot: bool,
+    /// Only overwrite the existing `loi_vendor` partition without repartitioning.
+    pub update_vendor: bool,
+    /// Only overwrite the existing `loi_system` partition without repartitioning.
+    pub update_system: bool,
+    /// Pass `--busy-cpu` to `orchard run` when booting recovery.
+    pub busy_cpu: bool,
     /// Don't ask before writing the partition table.
     pub yes: bool,
 }
@@ -302,16 +308,114 @@ pub fn run(req: InstallRequest) -> Result<()> {
             "{} missing; run `loi build --only recovery`",
             payload.display()
         );
-        println!("Booting the loi recovery; orchard asks before it boots the phone.");
-        let status = dev
-            .command()
-            .args(["run", "--device", board.board_id])
-            .arg(&payload)
-            .status()
-            .context("failed to run orchard run")?;
-        ensure!(status.success(), "orchard run failed ({status})");
+        println!("Waiting for DFU mode (05ac:1227) without forcing Recovery Mode...");
+        loop {
+            // Poll `orchard devices --json` ourselves until DFU appears so `orchard run`
+            // never kicks iOS into Recovery Mode.
+            loop {
+                let out = dev.command().args(["devices", "--json"]).output().ok();
+                let is_dfu = out
+                    .as_ref()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                    .and_then(|v| v["devices"][0]["mode"].as_str().map(|m| m == "dfu"))
+                    .unwrap_or(false);
+                if is_dfu {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            println!("DFU detected! Booting loi recovery...");
+            let mut cmd = dev.command();
+            cmd.args(["run", "--palera1n", "--device", board.board_id]);
+            if req.busy_cpu {
+                cmd.arg("--busy-cpu");
+            }
+            cmd.arg(&payload);
+            let status = cmd
+                .status()
+                .context("failed to run orchard run")?;
+            if status.success() {
+                break;
+            }
+            if status.code() == Some(8) {
+                println!("A11 checkm8 missed the race; re-enter DFU to retry automatically...");
+                continue;
+            }
+            ensure!(status.success(), "orchard run failed ({status})");
+        }
     }
     wait_for_agent(&mut dev)?;
+    if req.update_vendor || req.update_system {
+        let disk: DiskSnapshot = call(&mut dev, &["inspect"])?;
+        let mut targets: Vec<(&str, &Path, u32)> = Vec::new();
+        if req.update_vendor {
+            let part = disk
+                .partitions
+                .iter()
+                .find(|p| p.label == LABEL_VENDOR)
+                .with_context(|| {
+                    format!("no existing `{LABEL_VENDOR}` partition on {}", disk.device_path)
+                })?;
+            let part_bytes = (part.end_lba - part.start_lba + 1) * disk.block_size;
+            let img_bytes = fs::metadata(&inputs.vendor)?.len();
+            ensure!(
+                img_bytes <= part_bytes,
+                "{} ({img_bytes} bytes) does not fit existing {LABEL_VENDOR} ({part_bytes} bytes)",
+                inputs.vendor.display()
+            );
+            targets.push((LABEL_VENDOR, inputs.vendor.as_path(), part.index));
+        }
+        if req.update_system {
+            let part = disk
+                .partitions
+                .iter()
+                .find(|p| p.label == LABEL_SYSTEM)
+                .with_context(|| {
+                    format!("no existing `{LABEL_SYSTEM}` partition on {}", disk.device_path)
+                })?;
+            let part_bytes = (part.end_lba - part.start_lba + 1) * disk.block_size;
+            let img_bytes = fs::metadata(&inputs.system)?.len();
+            ensure!(
+                img_bytes <= part_bytes,
+                "{} ({img_bytes} bytes) does not fit existing {LABEL_SYSTEM} ({part_bytes} bytes)",
+                inputs.system.display()
+            );
+            targets.push((LABEL_SYSTEM, inputs.system.as_path(), part.index));
+        }
+
+        // Recovery marks the NVMe disk and its partitions read-only at boot; unlock the disk
+        // and ONLY the requested partition(s) while keeping APFS and all other partitions read-only.
+        let mut unlock = format!("blockdev --setrw {}", disk.device_path);
+        for p in &disk.partitions {
+            let is_target = targets.iter().any(|(_, _, idx)| *idx == p.index);
+            let flag = if is_target { "--setrw" } else { "--setro" };
+            unlock.push_str(&format!(" && blockdev {flag} {}p{}", disk.device_path, p.index));
+        }
+        let status = dev
+            .command()
+            .args(["exec", "--", "sh", "-c", &unlock])
+            .status()
+            .context("failed to unlock target partition(s)")?;
+        ensure!(status.success(), "unlocking target partition(s) failed ({status})");
+
+        for (label, image, index) in &targets {
+            let img_bytes = fs::metadata(image)?.len();
+            println!(
+                "Updating existing {label} (#{index} on {}, {} MiB)...",
+                disk.device_path,
+                img_bytes >> 20
+            );
+            stream_image(&mut dev, label, image, staging.path())?;
+        }
+        let names: Vec<&str> = targets.iter().map(|(l, _, _)| *l).collect();
+        println!(
+            "Updated {}. Boot with `loi launch --board {}`.",
+            names.join(" + "),
+            board.board_id
+        );
+        return Ok(());
+    }
     let yes = req.yes;
     let installed = install(
         &mut dev,
@@ -362,7 +466,7 @@ fn confirm(plan: &PartitionPlan) -> Result<bool> {
 }
 
 /// The installed system, as the boot entry names it.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Installed {
     pub entry: M1n1BootEntry,
     pub partitions: Vec<CreatedPartition>,

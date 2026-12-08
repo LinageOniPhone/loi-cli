@@ -1,10 +1,14 @@
 mod build;
 mod clean;
+mod console;
 mod install;
 mod lineage;
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -107,6 +111,15 @@ enum Commands {
         /// The loi recovery is already running on the phone
         #[arg(long)]
         no_boot: bool,
+        /// Only update the existing `loi_vendor` partition (keeps APFS, system, userdata, and GPT untouched)
+        #[arg(long)]
+        update_vendor: bool,
+        /// Only update the existing `loi_system` partition (keeps APFS, vendor, userdata, and GPT untouched; can be combined with --update-vendor)
+        #[arg(long)]
+        update_system: bool,
+        /// Pass `--busy-cpu` to orchard when booting recovery
+        #[arg(long)]
+        busy_cpu: bool,
         /// Don't ask before writing the partition table
         #[arg(long)]
         yes: bool,
@@ -126,17 +139,67 @@ enum Commands {
         #[arg(long, short = 'n')]
         dry_run: bool,
     },
-    /// Start the installed system (orchard launch: DFU -> m1n1 -> the default boot entry)
+    /// Start the installed system from DFU mode.
+    ///
+    /// By default, boots the installed kernel, initrd, DTB and exact PARTUUID
+    /// cmdline from `install-record.json` in a single PongoOS -> m1n1 -> Linux
+    /// upload (`orchard run --kernel ... --no-wait`), bypassing m1n1's USB
+    /// uartproxy (which can fail USB SET_CONFIGURATION on A11/iPhone X) and
+    /// avoiding `orchard launch`'s recovery-mode retry loop. Pass `--proxy` to
+    /// use `orchard launch` via m1n1's BLS menu instead.
     Launch {
-        /// loi-workspace root, for its orchard checkout
+        /// loi-workspace root, for its orchard checkout and out/<board>/boot
         #[arg(long)]
         workspace: Option<PathBuf>,
-        /// Start exactly this boot entry instead of loader.conf's default
+        /// Target board (e.g. d221, d22); auto-detected from out/*/install-record.json if omitted
+        #[arg(long)]
+        board: Option<String>,
+        /// Start exactly this boot entry instead of loader.conf's default (implies --proxy)
         #[arg(long)]
         entry: Option<String>,
+        /// Use `orchard launch` (m1n1 USB uartproxy + NVMe BLS boot) instead of direct payload upload
+        #[arg(long)]
+        proxy: bool,
+        /// Show early kernel console on the phone display (`console=tty0 loglevel=7`)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        console: bool,
+        /// Stream live kernel + Android init logs over USB serial (/dev/ttyACM0) and save to out/<board>/last-boot.log
+        #[arg(long)]
+        usb_console: bool,
+        /// Pass `--busy-cpu` to orchard (stabilizes A11 checkm8 USB timing on some Linux hosts)
+        #[arg(long)]
+        busy_cpu: bool,
         /// Print the orchard command instead of running it
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Attach to the phone's live USB serial console (/dev/ttyACM0) in pure Rust
+    /// to follow boot logs or run a shell command on Android's console service
+    Console {
+        /// Serial device path (default: /dev/ttyACM0)
+        #[arg(long, default_value = console::DEFAULT_DEVICE)]
+        device: PathBuf,
+        /// Optional log file to tee captured output into
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Append to `--log` instead of truncating it
+        #[arg(long)]
+        append: bool,
+        /// Seconds to wait for the serial device to appear
+        #[arg(long, default_value_t = 30)]
+        wait_secs: u64,
+        /// Stop after this many seconds (omit to follow until disconnect / Ctrl+C)
+        #[arg(long)]
+        duration_secs: Option<u64>,
+        /// Stop early after this many seconds of silence (once >10 KiB captured)
+        #[arg(long)]
+        idle_secs: Option<u64>,
+        /// Run a single shell command on Android's console service and print its output
+        #[arg(long)]
+        exec: Option<String>,
+        /// Timeout in seconds for `--exec`
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
     },
 }
 
@@ -447,6 +510,9 @@ fn main() -> Result<()> {
             layout,
             dry_run,
             no_boot,
+            update_vendor,
+            update_system,
+            busy_cpu,
             yes,
         } => install::run(install::InstallRequest {
             workspace,
@@ -454,6 +520,9 @@ fn main() -> Result<()> {
             layout: layout.into(),
             dry_run_disk: dry_run,
             no_boot,
+            update_vendor,
+            update_system,
+            busy_cpu,
             yes,
         })?,
         Commands::Clean {
@@ -469,22 +538,398 @@ fn main() -> Result<()> {
         })?,
         Commands::Launch {
             workspace,
+            board,
             entry,
+            proxy,
+            console,
+            usb_console,
+            busy_cpu,
             dry_run,
         } => {
             let ws = build::paths(workspace)?;
             let mut cmd = orchard_command(&ws.orchard);
-            cmd.arg("launch");
-            if let Some(entry) = entry {
-                cmd.arg("--entry").arg(entry);
+            let mut boot_log_path: Option<PathBuf> = None;
+            let use_proxy = proxy || entry.is_some();
+            if use_proxy {
+                cmd.arg("launch");
+                if let Some(ref entry) = entry {
+                    cmd.arg("--entry").arg(entry);
+                }
+            } else {
+                let board_id = resolve_installed_board(&ws.out, board.as_deref())?;
+                let board_out = ws.out.join(&board_id);
+                boot_log_path = Some(board_out.join("last-boot.log"));
+                let record_path = board_out.join(install::RECORD);
+                let raw = std::fs::read(&record_path).with_context(|| {
+                    format!(
+                        "missing {}; run `loi install --board {board_id}` first",
+                        record_path.display()
+                    )
+                })?;
+                let installed: install::Installed = serde_json::from_slice(&raw)
+                    .with_context(|| format!("failed to parse {}", record_path.display()))?;
+                let boot_dir = board_out.join("boot");
+                let kernel = boot_dir.join("linux");
+                let initrd = boot_dir.join("initrd");
+                let dtb_name = Path::new(&installed.entry.devicetree)
+                    .file_name()
+                    .context("install-record.json has invalid devicetree path")?;
+                let dtb = boot_dir.join(dtb_name);
+                for (label, path) in [("kernel", &kernel), ("initrd", &initrd), ("dtb", &dtb)] {
+                    anyhow::ensure!(
+                        path.is_file(),
+                        "missing {label} at {}; run `loi build --board {board_id}`",
+                        path.display()
+                    );
+                }
+                let mut bootargs = installed.entry.cmdline.clone();
+                if !bootargs
+                    .iter()
+                    .any(|a| a.starts_with("androidboot.verifiedbootstate="))
+                {
+                    bootargs.push("androidboot.verifiedbootstate=orange".into());
+                }
+                if console {
+                    if !bootargs.iter().any(|a| a.starts_with("console=tty0")) {
+                        bootargs.push("console=tty0".into());
+                    }
+                    if !bootargs.iter().any(|a| a.starts_with("loglevel=")) {
+                        bootargs.push("loglevel=7".into());
+                    }
+                }
+                if usb_console {
+                    // Use 05ac:4144 so Orchard's udev rule grants the user rw access on /dev/ttyACM0.
+                    bootargs.push("g_serial.enable=1".into());
+                    bootargs.push("g_serial.idVendor=0x05ac".into());
+                    bootargs.push("g_serial.idProduct=0x4144".into());
+                    bootargs.push("console=ttyGS0,115200".into());
+                    if !bootargs.iter().any(|a| a.starts_with("printk.devkmsg=")) {
+                        bootargs.push("printk.devkmsg=on".into());
+                    }
+                    if !bootargs.iter().any(|a| a.starts_with("loglevel=")) {
+                        bootargs.push("loglevel=7".into());
+                    }
+                } else {
+                    // Leave 230100000.usbdev free for Android's configfs adbd gadget.
+                    bootargs.push("g_serial.enable=0".into());
+                }
+                cmd.arg("run")
+                    .arg("--palera1n")
+                    .arg("--no-wait");
+                if busy_cpu {
+                    cmd.arg("--busy-cpu");
+                }
+                cmd.arg("--kernel")
+                    .arg(&kernel)
+                    .arg("--dtb")
+                    .arg(&dtb)
+                    .arg("--initramfs")
+                    .arg(&initrd)
+                    .arg("--bootargs")
+                    .arg(bootargs.join(" "));
             }
             if dry_run {
                 println!("{cmd:?}");
-            } else {
+            } else if use_proxy {
                 let status = cmd.status().context("failed to run orchard launch")?;
                 anyhow::ensure!(status.success(), "orchard launch failed ({status})");
+            } else {
+                let args: Vec<std::ffi::OsString> =
+                    cmd.get_args().map(|a| a.to_os_string()).collect();
+                run_clean_launch(&ws.orchard, &args, usb_console, boot_log_path.as_deref())?;
+            }
+        }
+        Commands::Console {
+            device,
+            log,
+            append,
+            wait_secs,
+            duration_secs,
+            idle_secs,
+            exec,
+            timeout_secs,
+        } => {
+            if let Some(cmd) = exec {
+                let out = console::exec_command(
+                    &device,
+                    &cmd,
+                    Duration::from_secs(timeout_secs),
+                )?;
+                print!("{out}");
+            } else {
+                console::capture(
+                    &device,
+                    log.as_deref(),
+                    Duration::from_secs(wait_secs),
+                    duration_secs.map(Duration::from_secs),
+                    idle_secs.map(Duration::from_secs),
+                    append,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OrchardDeviceList {
+    #[serde(default)]
+    devices: Vec<OrchardDevice>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OrchardDevice {
+    mode: Option<String>,
+    location: Option<String>,
+    product: Option<String>,
+    serial_port: Option<String>,
+}
+
+fn query_orchard_device(orchard_checkout: &Path) -> Option<OrchardDevice> {
+    let out = orchard_command(orchard_checkout)
+        .args(["devices", "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let parsed: OrchardDeviceList = serde_json::from_slice(&out.stdout).ok()?;
+    parsed.devices.into_iter().next()
+}
+
+fn run_clean_launch(
+    orchard_checkout: &Path,
+    orchard_args: &[std::ffi::OsString],
+    usb_console: bool,
+    boot_log_path: Option<&Path>,
+) -> Result<()> {
+    let start = Instant::now();
+    let ts = |s: Instant| format!("[{:5.1}s]", s.elapsed().as_secs_f32());
+    let mut attempt = 0u32;
+
+    loop {
+        attempt += 1;
+        println!("{} Checking connected device (attempt {attempt})...", ts(start));
+        if let Some(dev) = query_orchard_device(orchard_checkout) {
+            let mode = dev.mode.as_deref().unwrap_or("unknown");
+            let loc = dev.location.as_deref().unwrap_or("?");
+            let prod = dev.product.as_deref().unwrap_or("device");
+            println!(
+                "{} Device state: mode={mode} location={loc} product=\"{prod}\" serial={}",
+                ts(start),
+                dev.serial_port.as_deref().unwrap_or("none")
+            );
+            if mode != "dfu" {
+                match mode {
+                    "m1n1" => {
+                        println!("  -> Phone is stuck in bare m1n1. Force-reboot to iOS (quick Vol Up, quick Vol Down, hold Side until Apple logo), then enter DFU.");
+                    }
+                    "recovery" => {
+                        println!("  -> Phone is in Recovery Mode. Run `orchard recovery auto-boot on` to boot iOS, then enter DFU.");
+                    }
+                    "normal" => {
+                        println!("  -> Phone is in iOS. Put it into DFU mode (Vol Up -> Vol Down -> hold Side until black -> Side+Vol Down 5s -> Vol Down 10s).");
+                    }
+                    _ => {
+                        println!("  -> Put the phone into DFU mode.");
+                    }
+                }
+                println!("{} Waiting for DFU mode (05ac:1227)...", ts(start));
+                let mut last_mode = mode.to_string();
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let cur = query_orchard_device(orchard_checkout)
+                        .and_then(|d| d.mode)
+                        .unwrap_or_else(|| "disconnected".into());
+                    if cur != last_mode {
+                        println!("{} USB state changed: {last_mode} -> {cur}", ts(start));
+                        last_mode = cur.clone();
+                    }
+                    if cur == "dfu" {
+                        break;
+                    }
+                }
+            }
+        } else {
+            println!(
+                "{} No device detected yet. Waiting for DFU mode (05ac:1227)...",
+                ts(start)
+            );
+            let mut last_mode = "disconnected".to_string();
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let cur = query_orchard_device(orchard_checkout)
+                    .and_then(|d| d.mode)
+                    .unwrap_or_else(|| "disconnected".into());
+                if cur != last_mode {
+                    println!("{} USB state changed: {last_mode} -> {cur}", ts(start));
+                    last_mode = cur.clone();
+                }
+                if cur == "dfu" {
+                    break;
+                }
+            }
+        }
+
+        println!(
+            "{} DFU detected! Uploading PongoOS -> m1n1 -> LineageOS 24 (single-shot, no m1n1 proxy)...",
+            ts(start)
+        );
+        let mut cmd = orchard_command(orchard_checkout);
+        cmd.args(orchard_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("failed to spawn orchard run")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let pump = |stream: Box<dyn std::io::Read + Send>, tag: &'static str, s: Instant| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stream);
+                let mut prev = String::new();
+                for line in reader.lines().map_while(Result::ok) {
+                    let clean = strip_ansi_and_spinner(&line);
+                    if clean.is_empty() || clean == prev {
+                        continue;
+                    }
+                    println!("[{:5.1}s] [{tag}] {clean}", s.elapsed().as_secs_f32());
+                    prev = clean;
+                }
+            })
+        };
+        let t_out = stdout.map(|s| pump(Box::new(s), "orchard", start));
+        let t_err = stderr.map(|s| pump(Box::new(s), "orchard", start));
+
+        let status = child.wait().context("failed waiting for orchard run")?;
+        if let Some(t) = t_out {
+            let _ = t.join();
+        }
+        if let Some(t) = t_err {
+            let _ = t.join();
+        }
+        if status.success() {
+            break;
+        }
+        if status.code() == Some(8) {
+            println!(
+                "{} A11 checkm8 missed the race and the phone restarted normally (normal on A11). Re-enter DFU to retry automatically (Ctrl+C to stop).",
+                ts(start)
+            );
+            continue;
+        }
+        anyhow::bail!("orchard run failed ({status})");
+    }
+    if usb_console {
+        let log_display = boot_log_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(stdout only)".into());
+        println!(
+            "{} Boot payload handed off! Waiting for USB serial console ({}) -> {log_display}",
+            ts(start),
+            console::DEFAULT_DEVICE
+        );
+        console::capture(
+            Path::new(console::DEFAULT_DEVICE),
+            boot_log_path,
+            Duration::from_secs(30),
+            Some(Duration::from_secs(90)),
+            Some(Duration::from_secs(20)),
+            false,
+        )?;
+        return Ok(());
+    }
+
+    println!(
+        "{} Boot payload handed off to LineageOS 24! Watching USB/ADB for 30s...",
+        ts(start)
+    );
+    let watch_end = Instant::now() + Duration::from_secs(30);
+    let mut last_usb = String::new();
+    while Instant::now() < watch_end {
+        if let Ok(out) = Command::new("lsusb").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let interesting: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    let lo = l.to_ascii_lowercase();
+                    lo.contains("apple")
+                        || lo.contains("1209:316d")
+                        || lo.contains("18d1:")
+                        || lo.contains("0525:")
+                        || lo.contains("android")
+                        || lo.contains("adb")
+                        || lo.contains("lineage")
+                })
+                .collect();
+            let joined = interesting.join(" | ");
+            if joined != last_usb {
+                println!(
+                    "{} USB: {}",
+                    ts(start),
+                    if joined.is_empty() {
+                        "(enumerating...)"
+                    } else {
+                        &joined
+                    }
+                );
+                last_usb = joined;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    println!("{} Done watching USB. Check the iPhone X display or `adb devices`!", ts(start));
+    Ok(())
+}
+
+fn strip_ansi_and_spinner(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || ('\u{2800}'..='\u{28ff}').contains(&c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+fn resolve_installed_board(out: &Path, requested: Option<&str>) -> Result<String> {
+    if let Some(board) = requested {
+        return Ok(board.to_string());
+    }
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(out) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join(install::RECORD).is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    found.push(name.to_string());
+                }
+            }
+        }
+    }
+    found.sort();
+    match found.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => anyhow::bail!(
+            "no {} found under {}; pass --board <id> or run `loi install` first",
+            install::RECORD,
+            out.display()
+        ),
+        many => anyhow::bail!(
+            "multiple installed boards found ({}); pass --board <id>",
+            many.join(", ")
+        ),
+    }
 }

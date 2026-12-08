@@ -144,6 +144,11 @@ pub struct VendorRamdisk<'a> {
     pub modules: &'a Path,
     /// `vendor/firmware` of a `loi ipsw prepare` bundle, if built.
     pub firmware: Option<&'a Path>,
+    /// Optional `debug_ramdisk/adb_debug.prop` from a `userdebug` LineageOS build.
+    /// When present, packs `/force_debuggable` + `/adb_debug.prop` so unlocked
+    /// (`androidboot.verifiedbootstate=orange`) boots get `ro.debuggable=1` and
+    /// `ro.adb.secure=0`.
+    pub adb_debug_prop: Option<&'a Path>,
 }
 
 impl VendorRamdisk<'_> {
@@ -167,6 +172,13 @@ impl VendorRamdisk<'_> {
         add_tree(&mut cpio, &mut made, self.modules, "lib/modules")?;
         if let Some(firmware) = self.firmware {
             add_tree(&mut cpio, &mut made, firmware, "lib/firmware")?;
+        }
+        if let Some(prop_path) = self.adb_debug_prop {
+            let prop_bytes = fs::read(prop_path)?;
+            cpio.file("force_debuggable", &[]);
+            cpio.file("adb_debug.prop", &prop_bytes);
+            cpio.file_with_parents("first_stage_ramdisk/force_debuggable", &[], &mut made);
+            cpio.file_with_parents("first_stage_ramdisk/adb_debug.prop", &prop_bytes, &mut made);
         }
 
         let mut gz = GzEncoder::new(Vec::new(), Compression::best());
@@ -259,6 +271,7 @@ mod tests {
             fstab: &fstab,
             modules: &modules,
             firmware: Some(&firmware),
+            adb_debug_prop: None,
         }
         .build()
         .unwrap();
