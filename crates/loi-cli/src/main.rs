@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use loi_core::boot_entry::apply_a11_cma_default;
 use loi_core::{
     AppleBoard, DiskSnapshot, M1n1BootEntry, PartitionPlanRequest, inspect_gsi,
     plan_android_layout, render_boot_cfg, supported_boards,
@@ -591,6 +592,7 @@ fn main() -> Result<()> {
                     );
                 }
                 let mut bootargs = installed.entry.cmdline.clone();
+                apply_a11_cma_default(&mut bootargs);
                 if !bootargs
                     .iter()
                     .any(|a| a.starts_with("androidboot.verifiedbootstate="))
@@ -949,10 +951,11 @@ fn resolve_installed_board(out: &Path, requested: Option<&str>) -> Result<String
     if let Ok(entries) = std::fs::read_dir(out) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() && path.join(install::RECORD).is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    found.push(name.to_string());
-                }
+            if path.is_dir()
+                && path.join(install::RECORD).is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                found.push(name.to_string());
             }
         }
     }

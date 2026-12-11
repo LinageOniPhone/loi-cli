@@ -23,7 +23,7 @@ use loi_boot::ramdisk::{VendorRamdisk, generic_ramdisk, initrd};
 use loi_core::AppleBoard;
 use loi_ipsw::{orchard_command, prepare_orchard_firmware};
 
-use crate::lineage::{LineageBuild, LineageConfig, Project};
+use crate::lineage::{LineageBuild, LineageConfig, Project, asahi_gpu_build};
 use serde::Deserialize;
 
 pub const MANIFEST: &str = "loi-workspace.toml";
@@ -560,7 +560,6 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
     let kernel = ws.out.join("kernel/artifacts");
     let board_dir = ws.out.join(board.board_id);
     let boot = board_dir.join("boot");
-    remove_if_present(&boot)?;
     fs::create_dir_all(&boot)?;
 
     let dtb = board.dtb_name;
@@ -585,9 +584,21 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
             .join("debug_ramdisk/adb_debug.prop");
         p.is_file().then_some(p)
     });
+    let modules = kernel.join("ramdisk-modules");
+    let module_load = if asahi_gpu_build()? {
+        ensure!(
+            modules.join("powervr.ko").is_file(),
+            "missing Orchard powervr.ko"
+        );
+        let load = fs::read_to_string(modules.join("modules.load"))?;
+        Some(load.replace("powervr-t8015.ko\n", "powervr.ko\n"))
+    } else {
+        None
+    };
     let vendor = VendorRamdisk {
         fstab: &ws.vendor.join(FSTAB),
-        modules: &kernel.join("ramdisk-modules"),
+        modules: &modules,
+        module_load: module_load.as_deref(),
         firmware: firmware.is_dir().then_some(firmware.as_path()),
         adb_debug_prop: adb_debug_prop.as_deref(),
     }
@@ -602,6 +613,10 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
         Some(path) => path.clone(),
         None if lineage_ramdisk.is_file() => lineage_ramdisk,
         None => {
+            let old_initrd = boot.join("initrd");
+            if old_initrd.is_file() {
+                fs::remove_file(old_initrd)?;
+            }
             println!(
                 "{}: wrote vendor-ramdisk.cpio.gz only; build LineageOS (`--only lineage`) or pass \
                  --generic-ramdisk <init_boot.img> for a bootable initrd",

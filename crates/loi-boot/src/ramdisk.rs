@@ -142,6 +142,8 @@ pub struct VendorRamdisk<'a> {
     pub fstab: &'a Path,
     /// Flat module directory (loi-kbuild `ramdisk-modules/`).
     pub modules: &'a Path,
+    /// Override the module load order for the alternate A11 GPU build.
+    pub module_load: Option<&'a str>,
     /// `vendor/firmware` of a `loi ipsw prepare` bundle, if built.
     pub firmware: Option<&'a Path>,
     /// Optional `debug_ramdisk/adb_debug.prop` from a `userdebug` LineageOS build.
@@ -169,9 +171,15 @@ impl VendorRamdisk<'_> {
             &mut made,
         );
 
-        add_tree(&mut cpio, &mut made, self.modules, "lib/modules")?;
+        add_tree(
+            &mut cpio,
+            &mut made,
+            self.modules,
+            "lib/modules",
+            self.module_load,
+        )?;
         if let Some(firmware) = self.firmware {
-            add_tree(&mut cpio, &mut made, firmware, "lib/firmware")?;
+            add_tree(&mut cpio, &mut made, firmware, "lib/firmware", None)?;
         }
         if let Some(prop_path) = self.adb_debug_prop {
             let prop_bytes = fs::read(prop_path)?;
@@ -188,7 +196,13 @@ impl VendorRamdisk<'_> {
 }
 
 /// Adds every regular file under `src` at `dest/<relative path>`, in sorted order.
-fn add_tree(cpio: &mut Cpio, made: &mut Vec<String>, src: &Path, dest: &str) -> io::Result<()> {
+fn add_tree(
+    cpio: &mut Cpio,
+    made: &mut Vec<String>,
+    src: &Path,
+    dest: &str,
+    module_load: Option<&str>,
+) -> io::Result<()> {
     for entry in WalkDir::new(src).sort_by_file_name() {
         let entry = entry.map_err(io::Error::other)?;
         if !entry.file_type().is_file() {
@@ -200,7 +214,11 @@ fn add_tree(cpio: &mut Cpio, made: &mut Vec<String>, src: &Path, dest: &str) -> 
             .map_err(io::Error::other)?
             .to_str()
             .ok_or_else(|| invalid("non-UTF-8 path"))?;
-        cpio.file_with_parents(&format!("{dest}/{rel}"), &fs::read(entry.path())?, made);
+        let data = match (rel, module_load) {
+            ("modules.load", Some(contents)) => contents.as_bytes().to_vec(),
+            _ => fs::read(entry.path())?,
+        };
+        cpio.file_with_parents(&format!("{dest}/{rel}"), &data, made);
     }
     Ok(())
 }
@@ -270,6 +288,7 @@ mod tests {
         let gz = VendorRamdisk {
             fstab: &fstab,
             modules: &modules,
+            module_load: Some("powervr.ko\n"),
             firmware: Some(&firmware),
             adb_debug_prop: None,
         }
@@ -277,6 +296,15 @@ mod tests {
         .unwrap();
         let mut cpio = Vec::new();
         io::copy(&mut flate2::read::GzDecoder::new(&gz[..]), &mut cpio).unwrap();
+        assert!(
+            cpio.windows(b"powervr.ko\n".len())
+                .any(|s| s == b"powervr.ko\n")
+        );
+        assert!(
+            !cpio
+                .windows(b"nvme-apple.ko\n".len())
+                .any(|s| s == b"nvme-apple.ko\n")
+        );
         let names: Vec<String> = String::from_utf8_lossy(&cpio)
             .split('\0')
             .filter_map(|s| s.get(110..).map(str::to_owned))

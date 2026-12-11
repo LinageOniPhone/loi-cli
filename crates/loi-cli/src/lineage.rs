@@ -15,6 +15,17 @@ use serde::Deserialize;
 
 /// Images collected from `out/target/product/<board>/`.
 pub const IMAGES: [&str; 3] = ["system.img", "vendor.img", "ramdisk.img"];
+const XDROID_MESA_REVISION: &str = "2a5ce37960a586b9232aea07f1bb5dfabd1a237e";
+const ASAHI_MESA_REVISION: &str = "a87eade0973317ea23a4a55f7570c2c09b953e95";
+
+pub(crate) fn asahi_gpu_build() -> Result<bool> {
+    match std::env::var("LOI_A11_GPU") {
+        Ok(value) if value == "asahi" => Ok(true),
+        Ok(value) if value == "xdroid" => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => anyhow::bail!("LOI_A11_GPU must be xdroid or asahi"),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +48,7 @@ pub struct Project<'a> {
     pub checkout: &'a Path,
 }
 
-pub fn local_manifest(remote: &str, projects: &[(&str, &str, String)]) -> String {
+fn render_manifest(remote: &str, projects: &[(&str, &str, String)], asahi: bool) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Written by `loi build`: the iPhone X device and vendor trees at the workspace's pins. -->\n<manifest>\n",
     );
@@ -47,6 +58,18 @@ pub fn local_manifest(remote: &str, projects: &[(&str, &str, String)]) -> String
             "  <project name=\"{name}\" path=\"{path}\" remote=\"loi\" revision=\"{revision}\" upstream=\"main\" dest-branch=\"main\" />\n"
         ));
     }
+    let (revision, branch) = if asahi {
+        (ASAHI_MESA_REVISION, "main")
+    } else {
+        (XDROID_MESA_REVISION, "xdroid-lineage-24.0")
+    };
+    xml.push_str(&format!(
+        "  <project name=\"loi-mesa-a11\" path=\"external/mesa\" remote=\"loi\" revision=\"{revision}\" upstream=\"{branch}\" dest-branch=\"{branch}\" />\n"
+    ));
+    xml.push_str(
+        "  <remote name=\"loi-lineageos\" fetch=\"https://github.com/LineageOS/\" />\n\
+         \x20 <project name=\"android_hardware_linaro_libpm\" path=\"hardware/linaro/libpm\" remote=\"loi-lineageos\" revision=\"d062161c81d3d2b61b27425c2e39c728eab7f9f0\" upstream=\"lineage-24.0\" />\n",
+    );
     xml.push_str("</manifest>\n");
     xml
 }
@@ -132,7 +155,7 @@ impl LineageBuild<'_> {
         fs::create_dir_all(&manifests)?;
         fs::write(
             manifests.join("loi.xml"),
-            local_manifest(&cfg.remote, &pins),
+            render_manifest(&cfg.remote, &pins, asahi_gpu_build()?),
         )?;
 
         self.sh(&format!(
@@ -181,9 +204,10 @@ mod tests {
 
     #[test]
     fn local_manifest_pins_workspace_commits() {
-        let xml = local_manifest(
+        let xml = render_manifest(
             "https://github.com/LinageOniPhone/",
             &[("loi-device-d22", "device/apple/d22", "abc123".into())],
+            false,
         );
         assert!(
             xml.contains(r#"<remote name="loi" fetch="https://github.com/LinageOniPhone/" />"#)
@@ -192,5 +216,8 @@ mod tests {
             r#"<project name="loi-device-d22" path="device/apple/d22" remote="loi" revision="abc123" upstream="main""#
         ));
         assert!(xml.trim_end().ends_with("</manifest>"));
+        assert!(xml.contains(r#"path="external/mesa""#));
+        assert!(xml.contains(XDROID_MESA_REVISION));
+        assert!(render_manifest("https://example.org/", &[], true).contains(ASAHI_MESA_REVISION));
     }
 }

@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+// Keep this in sync with CONFIG_CMA_SIZE_MBYTES in loi-kernel-apple.
+const A11_CMA_BOOTARG: &str = "cma=512M";
+
+/// Backfill the display CMA default for installs created before it was recorded.
+pub fn apply_a11_cma_default(cmdline: &mut Vec<String>) {
+    if !cmdline.iter().any(|arg| arg.starts_with("cma=")) {
+        cmdline.push(A11_CMA_BOOTARG.into());
+    }
+}
+
 /// Orchard Boot Contract / BLS Type #1 entry read directly by OrchardLinux/m1n1
 /// (`/loader/entries/<token>-<version>.conf` on the FAT32 XBOOTLDR partition).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +57,7 @@ impl M1n1BootEntry {
                 "androidboot.selinux=permissive".into(),
                 "androidboot.init_fatal_reboot_target=recovery".into(),
                 "firmware_class.path=/vendor/firmware".into(),
+                A11_CMA_BOOTARG.into(),
                 "psi=1".into(),
                 "console=ttySAC0,115200".into(),
             ],
@@ -109,5 +120,17 @@ mod tests {
         assert!(rendered.contains("root=PARTUUID=4d6c1a2b-1111-2222-3333-444455556666"));
         assert!(rendered.contains("androidboot.hardware=apple_a11"));
         assert!(rendered.contains("androidboot.boot_devices=soc/259cc0000.nvme"));
+        assert!(rendered.contains("cma=512M"));
+    }
+
+    #[test]
+    fn adds_cma_default_to_legacy_entries_without_overriding_explicit_values() {
+        let mut legacy = vec!["ro".into()];
+        apply_a11_cma_default(&mut legacy);
+        apply_a11_cma_default(&mut legacy);
+        assert_eq!(legacy, ["ro", "cma=512M"]);
+        let mut explicit = vec!["cma=640M".into()];
+        apply_a11_cma_default(&mut explicit);
+        assert_eq!(explicit, ["cma=640M"]);
     }
 }
