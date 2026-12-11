@@ -563,11 +563,46 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
     fs::create_dir_all(&boot)?;
 
     let dtb = board.dtb_name;
-    for (src, dst) in [
-        ("Image.gz", "linux"),
-        (dtb, dtb),
-        (KERNEL_RELEASE, KERNEL_RELEASE),
-    ] {
+    let audio = board_dir.join("audio");
+    let firmware = board_dir.join("firmware/vendor/firmware");
+    // Only d221 has confirmed speaker playback and microphone capture.
+    // Rebuild against the current patched tree, retaining the stock artifact.
+    let board_dtb = if board.board_id == "d221" {
+        ensure!(
+            firmware.is_dir(),
+            "run loi build --only firmware before boot"
+        );
+        let scripts = ws.kernel.join("experiments/audio");
+        exec(
+            Command::new("sh")
+                .arg(scripts.join("build-dtb.sh"))
+                .arg(board.board_id)
+                .arg(ws.out.join("linux"))
+                .arg(&audio),
+            None,
+        )?;
+        exec(
+            Command::new("python3")
+                .arg(scripts.join("prepare-firmware.py"))
+                .arg(board.board_id)
+                .arg("--orchard-data")
+                .arg(&ws.orchard)
+                .arg("--out")
+                .arg(&audio),
+            None,
+        )?;
+        for blob in ["cs42l75-clp.bin", "t8015-smartio.bin"] {
+            fs::copy(
+                audio.join("lib/firmware/apple").join(blob),
+                firmware.join("apple").join(blob),
+            )?;
+        }
+        audio.join("t8015-d221-audio.dtb")
+    } else {
+        kernel.join(dtb)
+    };
+    fs::copy(board_dtb, boot.join(dtb))?;
+    for (src, dst) in [("Image.gz", "linux"), (KERNEL_RELEASE, KERNEL_RELEASE)] {
         fs::copy(kernel.join(src), boot.join(dst)).with_context(|| {
             format!(
                 "{} missing; run `loi build --only kernel`",
@@ -576,7 +611,6 @@ fn boot(ws: &Workspace, board: &AppleBoard) -> Result<()> {
         })?;
     }
 
-    let firmware = board_dir.join("firmware/vendor/firmware");
     let adb_debug_prop = ws.lineage.as_ref().and_then(|(_, lineage_dir)| {
         let p = lineage_dir
             .join("out/target/product")
