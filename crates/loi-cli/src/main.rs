@@ -169,6 +169,12 @@ enum Commands {
         /// Pass `--busy-cpu` to orchard (stabilizes A11 checkm8 USB timing on some Linux hosts)
         #[arg(long)]
         busy_cpu: bool,
+        /// Use Orchard's stock m1n1 instead of the local patched m1n1.bin
+        #[arg(long)]
+        stock_m1n1: bool,
+        /// Do not append `x-droid.cpuidle=1` to kernel bootargs (keeps A11 CPU deep-idle off)
+        #[arg(long)]
+        no_cpuidle: bool,
         /// Print the orchard command instead of running it
         #[arg(long)]
         dry_run: bool,
@@ -544,6 +550,8 @@ fn main() -> Result<()> {
             console,
             usb_console,
             busy_cpu,
+            stock_m1n1,
+            no_cpuidle,
             dry_run,
         } => {
             let ws = build::paths(workspace)?;
@@ -613,11 +621,22 @@ fn main() -> Result<()> {
                     // Leave 230100000.usbdev free for Android's configfs adbd gadget.
                     bootargs.push("g_serial.enable=0".into());
                 }
+                let patched_m1n1 = if stock_m1n1 {
+                    None
+                } else {
+                    resolve_patched_m1n1(&boot_dir, &ws.out)
+                };
+                if patched_m1n1.is_some() {
+                    apply_cpuidle_bootarg(&mut bootargs, no_cpuidle);
+                }
                 cmd.arg("run")
                     .arg("--palera1n")
                     .arg("--no-wait");
                 if busy_cpu {
                     cmd.arg("--busy-cpu");
+                }
+                if let Some(ref m1n1) = patched_m1n1 {
+                    cmd.arg("--m1n1").arg(m1n1);
                 }
                 cmd.arg("--kernel")
                     .arg(&kernel)
@@ -904,6 +923,24 @@ fn strip_ansi_and_spinner(input: &str) -> String {
     out.trim().to_string()
 }
 
+fn resolve_patched_m1n1(boot_dir: &Path, out_dir: &Path) -> Option<PathBuf> {
+    let board_m1n1 = boot_dir.join("m1n1.bin");
+    if board_m1n1.is_file() {
+        return Some(board_m1n1);
+    }
+    let shared_m1n1 = out_dir.join("m1n1").join("m1n1.bin");
+    if shared_m1n1.is_file() {
+        return Some(shared_m1n1);
+    }
+    None
+}
+
+fn apply_cpuidle_bootarg(bootargs: &mut Vec<String>, no_cpuidle: bool) {
+    if !no_cpuidle && !bootargs.iter().any(|a| a.starts_with("x-droid.cpuidle=")) {
+        bootargs.push("x-droid.cpuidle=1".into());
+    }
+}
+
 fn resolve_installed_board(out: &Path, requested: Option<&str>) -> Result<String> {
     if let Some(board) = requested {
         return Ok(board.to_string());
@@ -931,5 +968,50 @@ fn resolve_installed_board(out: &Path, requested: Option<&str>) -> Result<String
             "multiple installed boards found ({}); pass --board <id>",
             many.join(", ")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpuidle_bootarg_appends_by_default_and_respects_overrides() {
+        let mut args = vec!["root=PARTUUID=abc".to_string(), "ro".to_string()];
+        apply_cpuidle_bootarg(&mut args, false);
+        assert!(args.iter().any(|a| a == "x-droid.cpuidle=1"));
+
+        let mut no_args = vec!["root=PARTUUID=abc".to_string()];
+        apply_cpuidle_bootarg(&mut no_args, true);
+        assert!(!no_args.iter().any(|a| a.starts_with("x-droid.cpuidle=")));
+
+        let mut explicit_off = vec!["x-droid.cpuidle=0".to_string()];
+        apply_cpuidle_bootarg(&mut explicit_off, false);
+        assert_eq!(explicit_off, vec!["x-droid.cpuidle=0".to_string()]);
+    }
+
+    #[test]
+    fn resolve_patched_m1n1_prefers_board_boot_dir_then_shared_out() {
+        let base = std::env::temp_dir().join(format!(
+            "loi-m1n1-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let boot_dir = base.join("d221").join("boot");
+        let shared_dir = base.join("m1n1");
+        fs::create_dir_all(&boot_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        assert_eq!(resolve_patched_m1n1(&boot_dir, &base), None);
+
+        let shared = shared_dir.join("m1n1.bin");
+        fs::write(&shared, b"shared").unwrap();
+        assert_eq!(resolve_patched_m1n1(&boot_dir, &base), Some(shared));
+
+        let board = boot_dir.join("m1n1.bin");
+        fs::write(&board, b"board").unwrap();
+        assert_eq!(resolve_patched_m1n1(&boot_dir, &base), Some(board));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
