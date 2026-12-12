@@ -162,12 +162,15 @@ impl LineageBuild<'_> {
             "repo sync -c -j{} --no-tags --no-clone-bundle --optimized-fetch --force-sync",
             self.jobs
         ))?;
-        // The reference HAL otherwise replaces the explicit ALSA capture
-        // address with "bottom". Allow reusing a previously patched tree.
+        // Both fixes live in hardware/interfaces. A local checkout may
+        // already have either patch from an earlier build.
         self.sh(
-            r#"patch_file=$PWD/vendor/apple/a11/patches/0006-audio-preserve-explicit-mic-address.patch
+            r#"patches=$PWD/vendor/apple/a11/patches
              cd hardware/interfaces || exit 1
-             git apply --reverse --check --quiet "$patch_file" || git apply "$patch_file""#,
+             for patch in 0006-audio-preserve-explicit-mic-address.patch 0007-audio-taptic-vibrator.patch; do
+                 git apply --reverse --check --quiet "$patches/$patch" ||
+                     git apply "$patches/$patch" || exit 1
+             done"#,
         )?;
         for board in self.boards {
             let id = board.board_id;
