@@ -164,7 +164,7 @@ enum Commands {
         /// Show early kernel console on the phone display (`console=tty0 loglevel=7`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         console: bool,
-        /// Stream live kernel + Android init logs over USB serial (/dev/ttyACM0) and save to out/<board>/last-boot.log
+        /// Stream live kernel + Android init logs over the iPhone's USB serial (05ac:4144) and save to out/<board>/last-boot.log
         #[arg(long)]
         usb_console: bool,
         /// Pass `--busy-cpu` to orchard (stabilizes A11 checkm8 USB timing on some Linux hosts)
@@ -180,12 +180,12 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Attach to the phone's live USB serial console (/dev/ttyACM0) in pure Rust
+    /// Attach to the phone's live USB serial console (the ttyACM* with USB ID 05ac:4144) in pure Rust
     /// to follow boot logs or run a shell command on Android's console service
     Console {
-        /// Serial device path (default: /dev/ttyACM0)
-        #[arg(long, default_value = console::DEFAULT_DEVICE)]
-        device: PathBuf,
+        /// Serial device (default: the ttyACM* with the iPhone's USB ID 05ac:4144)
+        #[arg(long)]
+        device: Option<PathBuf>,
         /// Optional log file to tee captured output into
         #[arg(long)]
         log: Option<PathBuf>,
@@ -608,7 +608,7 @@ fn main() -> Result<()> {
                     }
                 }
                 if usb_console {
-                    // Use 05ac:4144 so Orchard's udev rule grants the user rw access on /dev/ttyACM0.
+                    // Use 05ac:4144 so Orchard's udev rule grants the user rw access to its ttyACM node.
                     bootargs.push("g_serial.enable=1".into());
                     bootargs.push("g_serial.idVendor=0x05ac".into());
                     bootargs.push("g_serial.idProduct=0x4144".into());
@@ -631,9 +631,7 @@ fn main() -> Result<()> {
                 if patched_m1n1.is_some() {
                     apply_cpuidle_bootarg(&mut bootargs, no_cpuidle);
                 }
-                cmd.arg("run")
-                    .arg("--palera1n")
-                    .arg("--no-wait");
+                cmd.arg("run").arg("--palera1n").arg("--no-wait");
                 if busy_cpu {
                     cmd.arg("--busy-cpu");
                 }
@@ -670,12 +668,12 @@ fn main() -> Result<()> {
             exec,
             timeout_secs,
         } => {
+            let device = match device {
+                Some(device) => device,
+                None => console::wait_for_iphone_tty(Duration::from_secs(wait_secs))?,
+            };
             if let Some(cmd) = exec {
-                let out = console::exec_command(
-                    &device,
-                    &cmd,
-                    Duration::from_secs(timeout_secs),
-                )?;
+                let out = console::exec_command(&device, &cmd, Duration::from_secs(timeout_secs))?;
                 print!("{out}");
             } else {
                 console::capture(
@@ -730,7 +728,10 @@ fn run_clean_launch(
 
     loop {
         attempt += 1;
-        println!("{} Checking connected device (attempt {attempt})...", ts(start));
+        println!(
+            "{} Checking connected device (attempt {attempt})...",
+            ts(start)
+        );
         if let Some(dev) = query_orchard_device(orchard_checkout) {
             let mode = dev.mode.as_deref().unwrap_or("unknown");
             let loc = dev.location.as_deref().unwrap_or("?");
@@ -743,13 +744,19 @@ fn run_clean_launch(
             if mode != "dfu" {
                 match mode {
                     "m1n1" => {
-                        println!("  -> Phone is stuck in bare m1n1. Force-reboot to iOS (quick Vol Up, quick Vol Down, hold Side until Apple logo), then enter DFU.");
+                        println!(
+                            "  -> Phone is stuck in bare m1n1. Force-reboot to iOS (quick Vol Up, quick Vol Down, hold Side until Apple logo), then enter DFU."
+                        );
                     }
                     "recovery" => {
-                        println!("  -> Phone is in Recovery Mode. Run `orchard recovery auto-boot on` to boot iOS, then enter DFU.");
+                        println!(
+                            "  -> Phone is in Recovery Mode. Run `orchard recovery auto-boot on` to boot iOS, then enter DFU."
+                        );
                     }
                     "normal" => {
-                        println!("  -> Phone is in iOS. Put it into DFU mode (Vol Up -> Vol Down -> hold Side until black -> Side+Vol Down 5s -> Vol Down 10s).");
+                        println!(
+                            "  -> Phone is in iOS. Put it into DFU mode (Vol Up -> Vol Down -> hold Side until black -> Side+Vol Down 5s -> Vol Down 10s)."
+                        );
                     }
                     _ => {
                         println!("  -> Put the phone into DFU mode.");
@@ -845,12 +852,15 @@ fn run_clean_launch(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(stdout only)".into());
         println!(
-            "{} Boot payload handed off! Waiting for USB serial console ({}) -> {log_display}",
+            "{} Boot payload handed off! Waiting for the iPhone's USB serial console ({}:{}) -> {log_display}",
             ts(start),
-            console::DEFAULT_DEVICE
+            console::IPHONE_USB_ID.0,
+            console::IPHONE_USB_ID.1
         );
+        let tty = console::wait_for_iphone_tty(Duration::from_secs(60))?;
+        println!("{} iPhone console is {}", ts(start), tty.display());
         console::capture(
-            Path::new(console::DEFAULT_DEVICE),
+            &tty,
             boot_log_path,
             Duration::from_secs(30),
             Some(Duration::from_secs(90)),
@@ -898,7 +908,10 @@ fn run_clean_launch(
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    println!("{} Done watching USB. Check the iPhone X display or `adb devices`!", ts(start));
+    println!(
+        "{} Done watching USB. Check the iPhone X display or `adb devices`!",
+        ts(start)
+    );
     Ok(())
 }
 
@@ -995,10 +1008,8 @@ mod tests {
 
     #[test]
     fn resolve_patched_m1n1_prefers_board_boot_dir_then_shared_out() {
-        let base = std::env::temp_dir().join(format!(
-            "loi-m1n1-resolve-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("loi-m1n1-resolve-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let boot_dir = base.join("d221").join("boot");
         let shared_dir = base.join("m1n1");

@@ -1,5 +1,5 @@
 //! Pure-Rust non-blocking USB serial console reader, follower, and command runner
-//! for `/dev/ttyACM0` (`g_serial` / `console=ttyGS0,115200`).
+//! for the iPhone's `/dev/ttyACM*` (`05ac:4144`, `g_serial` / `console=ttyGS0,115200`).
 //!
 //! Uses `O_NOCTTY | O_NONBLOCK` + safe `rustix::termios` (`CLOCAL | CREAD`, raw
 //! mode, `-HUPCL`) and `rustix::event::poll` so it never hangs on CDC-ACM carrier
@@ -21,7 +21,46 @@ use rustix::termios::{
 const O_NOCTTY: i32 = 0x100;
 const O_NONBLOCK: i32 = 0x800;
 
-pub const DEFAULT_DEVICE: &str = "/dev/ttyACM0";
+/// USB ID of the iPhone's serial console (g_serial, or an Orchard payload's ACM).
+pub const IPHONE_USB_ID: (&str, &str) = ("05ac", "4144");
+
+/// The `/dev/ttyACM*` whose USB device is the iPhone (`05ac:4144`), if attached.
+/// Other phones (a Samsung's modem port, say) can hold lower ttyACM numbers.
+pub fn find_iphone_tty() -> Option<std::path::PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir("/sys/class/tty")
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ttyACM"))
+        .filter(|e| {
+            // device -> USB interface; its parent is the USB device with the IDs.
+            let usb = e.path().join("device/..");
+            let read = |f: &str| std::fs::read_to_string(usb.join(f)).unwrap_or_default();
+            read("idVendor").trim() == IPHONE_USB_ID.0
+                && read("idProduct").trim() == IPHONE_USB_ID.1
+        })
+        .map(|e| Path::new("/dev").join(e.file_name()))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// Waits up to `wait` for the iPhone's console port to enumerate.
+pub fn wait_for_iphone_tty(wait: Duration) -> Result<std::path::PathBuf> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(tty) = find_iphone_tty() {
+            return Ok(tty);
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no /dev/ttyACM* with USB ID {}:{} appeared within {}s",
+            IPHONE_USB_ID.0,
+            IPHONE_USB_ID.1,
+            wait.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 fn open_serial(dev: &Path, write: bool) -> io::Result<File> {
     let file = OpenOptions::new()
@@ -217,7 +256,7 @@ pub fn capture(
     Ok(total)
 }
 
-/// Run a shell command on Android's live `console` service over `/dev/ttyACM0`
+/// Run a shell command on Android's live `console` service over the iPhone's serial port
 /// and return the captured output between unique start/end markers.
 pub fn exec_command(dev: &Path, command: &str, timeout: Duration) -> Result<String> {
     let mut file = open_serial(dev, true)
@@ -239,9 +278,8 @@ pub fn exec_command(dev: &Path, command: &str, timeout: Duration) -> Result<Stri
     let end_mark = format!("__END_{tag}__");
     // Split marker literals with "" in the command line so TTY echo never
     // false-matches the real start/end markers emitted by the shell.
-    let payload = format!(
-        "\nprintf '\\n__BEG''IN_{tag}__\\n'; {command}; printf '\\n__EN''D_{tag}__\\n'\n"
-    );
+    let payload =
+        format!("\nprintf '\\n__BEG''IN_{tag}__\\n'; {command}; printf '\\n__EN''D_{tag}__\\n'\n");
     file.write_all(payload.as_bytes())
         .context("failed writing command to serial console")?;
     let _ = file.flush();
@@ -282,10 +320,7 @@ pub fn exec_command(dev: &Path, command: &str, timeout: Duration) -> Result<Stri
     let _ = tcflush(&file, QueueSelector::IOFlush);
     let text = String::from_utf8_lossy(&raw).replace('\r', "");
     if let Some(after_start) = text.split(&start_mark).nth(1) {
-        let body = after_start
-            .split(&end_mark)
-            .next()
-            .unwrap_or(after_start);
+        let body = after_start.split(&end_mark).next().unwrap_or(after_start);
         // Strip echoed command tail from the first line if present.
         let body = body.strip_prefix('\n').unwrap_or(body);
         return Ok(body.to_owned());
