@@ -332,9 +332,7 @@ pub fn run(req: InstallRequest) -> Result<()> {
                 cmd.arg("--busy-cpu");
             }
             cmd.arg(&payload);
-            let status = cmd
-                .status()
-                .context("failed to run orchard run")?;
+            let status = cmd.status().context("failed to run orchard run")?;
             if status.success() {
                 break;
             }
@@ -355,7 +353,10 @@ pub fn run(req: InstallRequest) -> Result<()> {
                 .iter()
                 .find(|p| p.label == LABEL_VENDOR)
                 .with_context(|| {
-                    format!("no existing `{LABEL_VENDOR}` partition on {}", disk.device_path)
+                    format!(
+                        "no existing `{LABEL_VENDOR}` partition on {}",
+                        disk.device_path
+                    )
                 })?;
             let part_bytes = (part.end_lba - part.start_lba + 1) * disk.block_size;
             let img_bytes = fs::metadata(&inputs.vendor)?.len();
@@ -372,7 +373,10 @@ pub fn run(req: InstallRequest) -> Result<()> {
                 .iter()
                 .find(|p| p.label == LABEL_SYSTEM)
                 .with_context(|| {
-                    format!("no existing `{LABEL_SYSTEM}` partition on {}", disk.device_path)
+                    format!(
+                        "no existing `{LABEL_SYSTEM}` partition on {}",
+                        disk.device_path
+                    )
                 })?;
             let part_bytes = (part.end_lba - part.start_lba + 1) * disk.block_size;
             let img_bytes = fs::metadata(&inputs.system)?.len();
@@ -390,14 +394,20 @@ pub fn run(req: InstallRequest) -> Result<()> {
         for p in &disk.partitions {
             let is_target = targets.iter().any(|(_, _, idx)| *idx == p.index);
             let flag = if is_target { "--setrw" } else { "--setro" };
-            unlock.push_str(&format!(" && blockdev {flag} {}p{}", disk.device_path, p.index));
+            unlock.push_str(&format!(
+                " && blockdev {flag} {}p{}",
+                disk.device_path, p.index
+            ));
         }
         let status = dev
             .command()
             .args(["exec", "--", "sh", "-c", &unlock])
             .status()
             .context("failed to unlock target partition(s)")?;
-        ensure!(status.success(), "unlocking target partition(s) failed ({status})");
+        ensure!(
+            status.success(),
+            "unlocking target partition(s) failed ({status})"
+        );
 
         for (label, image, index) in &targets {
             let img_bytes = fs::metadata(image)?.len();
