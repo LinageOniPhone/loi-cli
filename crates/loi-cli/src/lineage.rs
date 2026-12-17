@@ -162,18 +162,17 @@ impl LineageBuild<'_> {
             "repo sync -c -j{} --no-tags --no-clone-bundle --optimized-fetch --force-sync",
             self.jobs
         ))?;
-        // Both fixes live in hardware/interfaces. A local checkout may
-        // already have either patch from an earlier build.
-        self.sh(
-            r#"patches=$PWD/vendor/apple/a11/patches
-             cd hardware/interfaces || exit 1
-             for patch in 0006-audio-preserve-explicit-mic-address.patch 0007-audio-taptic-vibrator.patch; do
-                 git apply --reverse --check --quiet "$patches/$patch" ||
-                     git apply "$patches/$patch" || exit 1
-             done"#,
-        )?;
+        self.sh(&patch_script())?;
         for board in self.boards {
             let id = board.board_id;
+            let fw_src = self.out.join(id).join("firmware/vendor/firmware");
+            if fw_src.is_dir() {
+                let fw_dst = self.tree.join("vendor/apple/a11/firmware");
+                if fw_dst.exists() {
+                    fs::remove_dir_all(&fw_dst)?;
+                }
+                copy_dir_all(&fw_src, &fw_dst)?;
+            }
             // One shared OUT_DIR: the second product reuses most of the first build.
             self.sh(&format!(
                 "source build/envsetup.sh && lunch lineage_{id}-{}-{} && m -j{}",
@@ -201,6 +200,70 @@ impl LineageBuild<'_> {
     }
 }
 
+const MINIGBM_PATCHES: [&str; 3] = [
+    "0001-minigbm-add-simpledrm-dumb-driver.patch",
+    "0004-minigbm-drop-drm-master-and-apple-h10p.patch",
+    "0009-minigbm-dumb-camera-preview-formats.patch",
+];
+
+const DRM_HWC_PATCHES: [&str; 3] = [
+    "0002-drm_hwcomposer-pass-client-target-damage.patch",
+    "0003-drm_hwcomposer-fast-sw2d-compositor.patch",
+    "0005-drm_hwcomposer-skip-missing-card-nodes.patch",
+];
+
+const HW_INTERFACES_PATCHES: [&str; 3] = [
+    "0006-audio-preserve-explicit-mic-address.patch",
+    "0007-audio-taptic-vibrator.patch",
+    "0008-camera-external-nv12-rgba-torch.patch",
+];
+
+fn patch_script() -> String {
+    let mut s = String::from("patches=$PWD/vendor/apple/a11/patches\n");
+    // 0004 sits on top of 0001 in drv.c and cros_gralloc_driver.cc, so skip 0001
+    // when 0004 is already reverse-applicable.
+    s.push_str(&format!(
+        "(cd external/minigbm && (\n\
+           git apply --reverse --check --quiet \"$patches/{p0004}\" || {{\n\
+             (git apply --reverse --check --quiet \"$patches/{p0001}\" || git apply \"$patches/{p0001}\") &&\n\
+             git apply \"$patches/{p0004}\"\n\
+           }}\n\
+         ) && (\n\
+           git apply --reverse --check --quiet \"$patches/{p0009}\" || git apply \"$patches/{p0009}\"\n\
+         )) || exit 1\n",
+        p0001 = MINIGBM_PATCHES[0],
+        p0004 = MINIGBM_PATCHES[1],
+        p0009 = MINIGBM_PATCHES[2],
+    ));
+    for (dir, patches) in [
+        ("external/drm_hwcomposer", &DRM_HWC_PATCHES[..]),
+        ("hardware/interfaces", &HW_INTERFACES_PATCHES[..]),
+    ] {
+        s.push_str(&format!(
+            "(cd {dir} && for patch in {list}; do\n\
+               git apply --reverse --check --quiet \"$patches/$patch\" || git apply \"$patches/$patch\" || exit 1\n\
+             done) || exit 1\n",
+            list = patches.join(" "),
+        ));
+    }
+    s
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst_path)?;
+        } else {
+            fs::copy(entry.path(), &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +273,18 @@ mod tests {
         let out = "ref: refs/heads/lineage-24.0\tHEAD\n4843590fdd7a\tHEAD\n";
         assert_eq!(default_branch(out), Some("lineage-24.0"));
         assert_eq!(default_branch("4843590fdd7a\tHEAD\n"), None);
+    }
+
+    #[test]
+    fn patch_script_covers_all_vendor_patches() {
+        let script = patch_script();
+        for patch in MINIGBM_PATCHES
+            .iter()
+            .chain(DRM_HWC_PATCHES.iter())
+            .chain(HW_INTERFACES_PATCHES.iter())
+        {
+            assert!(script.contains(patch), "missing {patch} in patch_script");
+        }
     }
 
     #[test]
